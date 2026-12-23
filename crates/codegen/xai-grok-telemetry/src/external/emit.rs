@@ -5,7 +5,6 @@
 
 use opentelemetry::KeyValue;
 use opentelemetry::logs::{AnyValue, LogRecord as _, Logger as _, Severity};
-use opentelemetry_sdk::trace::SpanProcessor as _;
 
 use super::ExternalTelemetry;
 use super::metrics::{Instruments, MetricIncrement};
@@ -64,17 +63,10 @@ fn for_each_identity_attr(
 /// Convert one mapped [`ExternalRecord`] into a log record and metric increments.
 /// Synchronous and cheap: the `BatchLogProcessor` queues the record; unlike the product-events path there is no `tokio::spawn`.
 pub(crate) fn emit_record(ext: &ExternalTelemetry, mut record: ExternalRecord) {
-    let ctx = crate::session_ctx::external_ctx_snapshot();
-    // Capture only the schema's default metadata, before any log content gates
-    // can substitute a raw tool name, command, or prompt.
-    if let Some(processor) = &ext.langfuse
-        && let Some(span) = super::langfuse::span(&record, ctx.as_ref())
-    {
-        processor.on_end(span);
-    }
     if ext.logger.is_none() && ext.instruments.is_none() {
         return;
     }
+    let ctx = crate::session_ctx::external_ctx_snapshot();
     let gates = *ext.gates.read();
 
     // Gated attributes: emitted only when the matching gate is on

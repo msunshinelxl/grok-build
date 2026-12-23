@@ -1806,9 +1806,14 @@ impl SessionActor {
             // The sampler task has no tracing ancestor; this parents its HTTP span under the region
             // without holding it open.
             request.traceparent = xai_grok_otel::span_traceparent(sampling_span.span());
-            self.sampler_handle
-                .submit_and_collect_with_metadata(request_id.clone(), request)
-                .await
+            // Scope only the agent's own sampling submission, not incidental work
+            // such as session naming or manual compaction on the shared sampler.
+            xai_grok_sampler::http_trace::scope(
+                xai_grok_telemetry::external::langfuse::observer(),
+                self.sampler_handle
+                    .submit_and_collect_with_metadata(request_id.clone(), request),
+            )
+            .await
         };
         let terminal_event_queued = collected.terminal_event_queued;
         let recovery_attempts = collected.doom_loop_recovery_attempts;

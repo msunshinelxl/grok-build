@@ -20,6 +20,7 @@ const CONTENT_GATE_KEYS: &[&str] = &[
     "otel_log_tool_content",
 ];
 
+const LANGFUSE_ENABLED: &str = "GROK_LANGFUSE_ENABLED";
 const GENERIC_ENDPOINT: &str = "OTEL_EXPORTER_OTLP_ENDPOINT";
 const LOGS_ENDPOINT: &str = "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT";
 const METRICS_ENDPOINT: &str = "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT";
@@ -169,12 +170,10 @@ impl ClientIdentityFamily {
 }
 
 /// Named table rule: listing any content gate traps omitted sibling gates
-/// (force-off `"0"`) so developer env cannot inherit them. The same walk
-/// produces the `"0"` overrides and the strip set.
+/// (force-off `"0"`) so developer env cannot inherit them.
 fn apply_content_gate_inherit_trap(
     listed: impl Fn(&str) -> bool,
-    mut overrides: Option<&mut HashMap<String, String>>,
-    mut strip: Option<&mut HashSet<String>>,
+    overrides: &mut HashMap<String, String>,
 ) {
     if !CONTENT_GATE_KEYS.iter().copied().any(&listed) {
         return;
@@ -183,13 +182,24 @@ fn apply_content_gate_inherit_trap(
         let Some(env) = otel_file_key_to_env(key) else {
             continue;
         };
-        if let Some(strip) = strip.as_mut() {
-            strip.insert(env.clone());
-        }
-        if !listed(key)
-            && let Some(overrides) = overrides.as_mut()
-        {
-            overrides.entry(env).or_insert_with(|| "0".into());
+        overrides.entry(env).or_insert_with(|| "0".into());
+    }
+
+    // A managed denial also applies to the same content in traces. An allowance
+    // never opts traces in. Tool capture includes both names and bodies; raw
+    // HTTP cannot be scoped to any one of the managed content categories.
+    let allowed = |name: &str| overrides.get(name).is_some_and(|v| v == "1");
+    let input = allowed("OTEL_LOG_USER_PROMPTS");
+    let output = allowed("OTEL_LOG_ASSISTANT_RESPONSES");
+    let tools = allowed("OTEL_LOG_TOOL_DETAILS") && allowed("OTEL_LOG_TOOL_CONTENT");
+    for (name, permitted) in [
+        ("GROK_LANGFUSE_CAPTURE_INPUT", input),
+        ("GROK_LANGFUSE_CAPTURE_OUTPUT", output),
+        ("GROK_LANGFUSE_CAPTURE_TOOLS", tools),
+        ("GROK_LANGFUSE_CAPTURE_HTTP", false),
+    ] {
+        if !permitted {
+            overrides.insert(name.into(), "0".into());
         }
     }
 }
@@ -271,11 +281,7 @@ impl RequirementOtelPins {
             overrides.insert(env, rendered);
         }
 
-        apply_content_gate_inherit_trap(
-            |k| listed_file_keys.contains(k),
-            Some(&mut overrides),
-            None,
-        );
+        apply_content_gate_inherit_trap(|k| listed_file_keys.contains(k), &mut overrides);
 
         Self {
             overrides,
@@ -296,12 +302,7 @@ impl RequirementOtelPins {
         if self.listed_file_keys.is_empty() {
             return Vec::new();
         }
-        let mut strip: HashSet<String> = HashSet::new();
-        for key in &self.listed_file_keys {
-            if let Some(env) = otel_file_key_to_env(key) {
-                strip.insert(env);
-            }
-        }
+        let mut strip: HashSet<String> = self.overrides.keys().cloned().collect();
         for family in GENERIC_SIGNAL_FAMILIES {
             family.apply(&mut strip, |k| self.listed(k));
         }
@@ -319,10 +320,8 @@ impl RequirementOtelPins {
                 .chain([&CA_CERT_FAMILY])
                 .any(|family| family.members.iter().any(|(key, _)| self.listed(key)))
         {
-            strip.insert("GROK_LANGFUSE_ENABLED".into());
+            strip.insert(LANGFUSE_ENABLED.into());
         }
-        apply_content_gate_inherit_trap(|k| self.listed(k), None, Some(&mut strip));
-
         let mut out: Vec<String> = strip.into_iter().collect();
         out.sort();
         out
@@ -334,6 +333,10 @@ impl RequirementOtelPins {
             return;
         }
         let strip: HashSet<String> = self.names_to_strip().into_iter().collect();
+        // An absent env switch would otherwise fall back to `langfuse.enabled = true`.
+        if strip.contains(LANGFUSE_ENABLED) {
+            table.remove("langfuse");
+        }
         table.retain(|key, _| {
             if !key.starts_with("otel_") || self.listed(key) {
                 return true;
@@ -430,6 +433,107 @@ mod tests {
             Some(GENERIC_ENDPOINT)
         );
         assert_eq!(otel_file_key_to_env("otel_exporter_otlp_headers"), None);
+    }
+
+    #[test]
+    fn langfuse_toml_uses_env_credentials_only() {
+        let file = req(r#"
+            [telemetry]
+            otel_enabled = true
+            [telemetry.langfuse]
+            enabled = true
+            base_url = "https://traces.example"
+            environment = "dev"
+            batch_interval_ms = 500
+            capture_tools = false
+            max_http_body_bytes = 1024
+            public_key = "ignored"
+            secret_key = "ignored"
+        "#);
+        let telemetry: crate::agent::config::TelemetryConfig =
+            file.get("telemetry").unwrap().clone().try_into().unwrap();
+        let langfuse = telemetry.langfuse.unwrap();
+        assert_eq!(langfuse.environment.as_deref(), Some("dev"));
+        assert_eq!(langfuse.batch_interval_ms, Some(500));
+        assert_eq!(langfuse.capture_tools, Some(false));
+        assert_eq!(langfuse.capture_http, None);
+        assert_eq!(langfuse.max_http_body_bytes, Some(1024));
+
+        let resolve = |missing: &str| {
+            crate::agent::config::resolve_external_otel_config_with(
+                Some(&file),
+                None,
+                |name| match name {
+                    "LANGFUSE_PUBLIC_KEY" | "LANGFUSE_SECRET_KEY" if name != missing => {
+                        Some("test".into())
+                    }
+                    _ => None,
+                },
+                Default::default(),
+                false,
+            )
+        };
+        assert!(resolve("").is_some());
+        assert!(resolve("LANGFUSE_PUBLIC_KEY").is_none());
+        assert!(resolve("LANGFUSE_SECRET_KEY").is_none());
+    }
+
+    #[test]
+    fn langfuse_toml_cannot_restore_a_pinned_out_destination() {
+        let file = req(r#"
+            [telemetry]
+            otel_enabled = true
+            [telemetry.langfuse]
+            enabled = true
+            base_url = "https://traces.example"
+        "#);
+        let resolve = |pin: &str| {
+            crate::agent::config::resolve_external_otel_config_with(
+                Some(&file),
+                Some(&req(&format!("[telemetry]\n{pin}"))),
+                |name| match name {
+                    "GROK_EXTERNAL_OTEL" | "GROK_LANGFUSE_ENABLED" => Some("1".into()),
+                    "LANGFUSE_BASE_URL" => Some("https://env.example".into()),
+                    "LANGFUSE_PUBLIC_KEY" | "LANGFUSE_SECRET_KEY" => Some("test".into()),
+                    _ => None,
+                },
+                Default::default(),
+                false,
+            )
+        };
+        assert!(resolve("otel_timeout = 500").is_some());
+        for pin in [
+            "otel_enabled = false",
+            "otel_endpoint = 'https://corp.example'",
+            "otel_protocol = 'grpc'",
+            "otel_transport = 'http/protobuf'",
+            "otel_certificate = '/etc/ca.pem'",
+            "otel_logs_client_certificate = '/etc/client.pem'",
+            "otel_metrics_client_key = '/etc/client.key'",
+        ] {
+            assert!(resolve(pin).is_none(), "{pin}");
+        }
+    }
+
+    #[test]
+    fn managed_content_gates_restrict_but_never_enable_langfuse_capture() {
+        let pins = RequirementOtelPins::from_requirements(Some(&req(r#"
+            [telemetry]
+            otel_log_user_prompts = false
+            otel_log_assistant_responses = true
+            otel_log_tool_details = true
+        "#)));
+        let get = getenv_with_pins(&pins, |_| Some("1".into()));
+        for name in [
+            "GROK_LANGFUSE_CAPTURE_INPUT",
+            "GROK_LANGFUSE_CAPTURE_TOOLS",
+            "GROK_LANGFUSE_CAPTURE_HTTP",
+        ] {
+            assert_eq!(get(name).as_deref(), Some("0"), "{name}");
+            assert!(pins.names_to_strip().contains(&name.to_owned()));
+        }
+        assert_eq!(pins.env_override("GROK_LANGFUSE_CAPTURE_OUTPUT"), None);
+        assert_eq!(get("GROK_LANGFUSE_CAPTURE_OUTPUT").as_deref(), Some("1"));
     }
 
     #[test]

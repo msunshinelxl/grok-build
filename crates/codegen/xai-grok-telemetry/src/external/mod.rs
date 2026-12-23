@@ -21,7 +21,7 @@
 
 pub mod config;
 mod emit;
-mod langfuse;
+pub mod langfuse;
 pub(crate) mod metrics;
 pub(crate) mod providers;
 mod redact;
@@ -36,7 +36,7 @@ use opentelemetry::logs::LoggerProvider as _;
 use opentelemetry::metrics::MeterProvider as _;
 use opentelemetry_sdk::logs::{SdkLogger, SdkLoggerProvider};
 use opentelemetry_sdk::metrics::SdkMeterProvider;
-use opentelemetry_sdk::trace::{BatchSpanProcessor, SpanProcessor};
+use opentelemetry_sdk::trace::SpanProcessor;
 
 pub use config::{ContentGates, ExternalOtelConfig, ExternalOtelFileConfig};
 
@@ -84,7 +84,7 @@ pub struct ExternalOtelRemotePolicy {
 /// The handle owning the external providers and optional trace processor.
 /// Never global; reached only through the [`EXTERNAL`] registry.
 pub struct ExternalTelemetry {
-    langfuse: Option<Arc<BatchSpanProcessor>>,
+    langfuse: Option<Arc<langfuse::Sink>>,
     logger_provider: Option<SdkLoggerProvider>,
     meter_provider: Option<SdkMeterProvider>,
     logger: Option<SdkLogger>,
@@ -343,6 +343,11 @@ pub fn is_active() -> bool {
         && matches!(EXTERNAL.get(), Some(Some(ext)) if ext.active.load(Ordering::Relaxed))
 }
 
+/// Avoid assembling every assistant bubble for logs when only traces are on.
+pub fn logs_active() -> bool {
+    is_active() && matches!(EXTERNAL.get(), Some(Some(ext)) if ext.logger.is_some())
+}
+
 /// Map and emit one typed telemetry event.
 /// No-op unless the stream is active and the event has an `external = …` mapping.
 /// Synchronous and cheap (the batch processor queues; nothing blocks on I/O).
@@ -354,6 +359,10 @@ pub fn emit<T: crate::events::TelemetryEvent>(data: &T) {
     let Some(ext) = active_handle() else {
         return;
     };
+    // Langfuse consumes typed turn facts directly, never the logs/metrics projection.
+    if ext.logger.is_none() && ext.instruments.is_none() {
+        return;
+    }
     let Some(record) = data.external_record() else {
         return;
     };
@@ -400,6 +409,9 @@ pub fn apply_remote_policy(policy: ExternalOtelRemotePolicy) {
 
 pub(crate) fn apply_remote_policy_on(ext: &ExternalTelemetry, policy: ExternalOtelRemotePolicy) {
     if policy.lock_content_gates {
+        if let Some(sink) = &ext.langfuse {
+            sink.lock_content();
+        }
         let mut gates = ext.gates.write();
         if gates.log_user_prompts
             || gates.log_tool_details
@@ -434,7 +446,7 @@ pub fn flush() {
 
 pub(crate) fn flush_on(ext: &ExternalTelemetry) {
     if let Some(p) = ext.langfuse.as_ref()
-        && let Err(e) = p.force_flush()
+        && let Err(e) = p.processor.force_flush()
     {
         tracing::debug!(error = %e, "Langfuse flush failed");
     }
@@ -466,7 +478,7 @@ pub fn shutdown() {
             move || {
                 // A slow Langfuse host must not consume the entire exit budget
                 // before the existing log and metric exporters even start.
-                let traces = langfuse.map(|p| std::thread::spawn(move || p.shutdown()));
+                let traces = langfuse.map(|p| std::thread::spawn(move || p.processor.shutdown()));
                 if let Some(p) = logger_provider
                     && let Err(e) = p.shutdown()
                 {

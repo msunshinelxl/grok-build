@@ -109,6 +109,18 @@ impl coordinator::ChildRunner for ShellChildRunner {
     }
     fn run(&self, mut run: coordinator::ChildRunRequest<Self::Control>) -> Self::RunFuture {
         let agent_ref = self.agent_ref.clone();
+        // Capture the active turn before async setup. The coordinator re-parents
+        // nested requests to the root but keeps the immediate spawner separately.
+        let langfuse_child = xai_grok_telemetry::external::langfuse::register_child(
+            &run.request.id,
+            run.spawner_session_id
+                .as_deref()
+                .unwrap_or(&run.request.parent_session_id),
+            match run.request.subagent_type.trim() {
+                "" => "subagent",
+                name => name,
+            },
+        );
         Box::pin(async move {
             let this = agent_ref.get();
             let parent_sid = run.request.parent_session_id.clone();
@@ -212,13 +224,17 @@ impl coordinator::ChildRunner for ShellChildRunner {
                     parent_session_id = %parent_sid,
                     subagent_id = %run.request.id,
                 ));
-                handle.spawn(crate::agent::subagent::run_shell_child(
-                    run,
-                    ctx,
-                    completion_data,
-                    gateway,
-                    root_span,
-                ))
+                handle.spawn(async move {
+                    let _langfuse_child = langfuse_child;
+                    crate::agent::subagent::run_shell_child(
+                        run,
+                        ctx,
+                        completion_data,
+                        gateway,
+                        root_span,
+                    )
+                    .await
+                })
             };
             drop(root_parent);
             join_worker_task(

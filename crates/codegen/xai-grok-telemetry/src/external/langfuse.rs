@@ -1,36 +1,111 @@
-//! Metadata-only Langfuse traces. This processor never sees internal spans,
-//! global OTEL context, gated log fields, or the application's auth provider.
+//! Per-agent Langfuse traces. The dedicated processor never sees internal spans,
+//! the global OTEL context, log content gates, or the application's auth provider.
+
+mod capture;
+mod http_trace;
+mod ingestion;
+mod turn;
+
+pub use http_trace::observer;
+pub use turn::{ChildGuard, Turn, record_model, record_tool, register_child};
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
-use std::time::{Duration, SystemTime};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use base64::Engine as _;
 use http::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
-use opentelemetry::trace::{
-    SpanContext, SpanId, SpanKind, Status, TraceFlags, TraceId, TraceState,
+use opentelemetry::KeyValue;
+use opentelemetry_proto::tonic::collector::trace::v1::{
+    ExportTraceServiceRequest, ExportTraceServiceResponse,
 };
-use opentelemetry::{InstrumentationScope, KeyValue};
-use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
 use opentelemetry_proto::transform::common::tonic::ResourceAttributesWithSchema;
 use opentelemetry_proto::transform::trace::tonic::group_spans_by_resource_and_scope;
 use opentelemetry_sdk::Resource;
 use opentelemetry_sdk::error::{OTelSdkError, OTelSdkResult};
-use opentelemetry_sdk::trace::{BatchSpanProcessor, SpanData, SpanExporter};
+use opentelemetry_sdk::trace::{BatchConfigBuilder, BatchSpanProcessor, SpanData, SpanExporter};
 use prost::Message as _;
 use reqwest::Url;
-use uuid::Uuid;
 
 use super::redact::ExportHealth;
-use super::schema::{
-    AttrValue, ExternalEventName as Event, ExternalKey as Key, ExternalRecord, SCOPE_NAME,
-};
-use crate::session_ctx::ExternalCtxSnapshot;
+use capture::Capture;
+
+pub(super) struct Sink {
+    pub(super) processor: BatchSpanProcessor,
+    capture: Capture,
+    locked: Arc<AtomicBool>,
+    registry: turn::Registry,
+}
+
+impl Sink {
+    pub(super) fn lock_content(&self) {
+        self.locked.store(true, Ordering::Release);
+    }
+
+    fn capture(&self) -> Capture {
+        if self.locked.load(Ordering::Acquire) {
+            Capture::default()
+        } else {
+            self.capture
+        }
+    }
+}
+
+fn sink() -> Option<Arc<Sink>> {
+    if !super::is_settings_gate_open() {
+        return None;
+    }
+    super::active_handle()?.langfuse.clone()
+}
+
+pub fn captures_tools() -> bool {
+    sink().is_some_and(|s| s.capture().tools)
+}
 
 #[derive(Clone, Debug)]
 pub(super) struct Config {
     endpoint: Url,
     authorization: HeaderValue,
+    protocol: Protocol,
+    environment: Option<String>,
+    interval: Duration,
+    capture: Capture,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Protocol {
+    Json,
+    Protobuf,
+    Ingestion,
+}
+
+impl Protocol {
+    fn accepted(self, bytes: &[u8]) -> bool {
+        if self == Self::Protobuf {
+            return ExportTraceServiceResponse::decode(bytes)
+                .is_ok_and(|r| r.partial_success.is_none_or(|p| p.rejected_spans == 0));
+        }
+        if bytes.is_empty() {
+            return self == Self::Json;
+        }
+        let Ok(serde_json::Value::Object(response)) = serde_json::from_slice(bytes) else {
+            return false;
+        };
+        if self == Self::Ingestion {
+            return response
+                .get("errors")
+                .and_then(|v| v.as_array())
+                .is_some_and(Vec::is_empty);
+        }
+        response
+            .get("partialSuccess")
+            .and_then(|p| p.get("rejectedSpans"))
+            .is_none_or(|n| n == 0 || n == "0")
+    }
+}
+
+fn enabled(value: Option<String>) -> bool {
+    value.as_deref().and_then(super::config::env_bool) == Some(true)
 }
 
 impl Config {
@@ -42,7 +117,8 @@ impl Config {
                 .trim_matches(['[', ']'])
                 .parse::<std::net::IpAddr>()
                 .is_ok_and(|ip| ip.is_loopback());
-        if !(endpoint.scheme() == "https" || (endpoint.scheme() == "http" && local))
+        let allow_http = local || enabled(getenv("GROK_LANGFUSE_ALLOW_INSECURE_HTTP"));
+        if !(endpoint.scheme() == "https" || (endpoint.scheme() == "http" && allow_http))
             || !endpoint.username().is_empty()
             || endpoint.password().is_some()
             || endpoint.query().is_some()
@@ -50,11 +126,33 @@ impl Config {
         {
             return None;
         }
+        if !local && endpoint.scheme() == "http" {
+            tracing::warn!(
+                "Langfuse plaintext HTTP explicitly enabled: credentials and trace data are not encrypted"
+            );
+        }
+        let protocol = match getenv("GROK_LANGFUSE_PROTOCOL")
+            .as_deref()
+            .unwrap_or("otlp")
+        {
+            "otlp" | "otlp-json" => Protocol::Json,
+            "otlp-protobuf" => Protocol::Protobuf,
+            "ingestion" => Protocol::Ingestion,
+            _ => {
+                tracing::warn!("Unsupported Langfuse protocol");
+                return None;
+            }
+        };
+        let suffix: &[&str] = if protocol == Protocol::Ingestion {
+            &["api", "public", "ingestion"]
+        } else {
+            &["api", "public", "otel", "v1", "traces"]
+        };
         endpoint
             .path_segments_mut()
             .ok()?
             .pop_if_empty()
-            .extend(["api", "public", "otel", "v1", "traces"]);
+            .extend(suffix);
         let public = getenv("LANGFUSE_PUBLIC_KEY")?;
         let secret = getenv("LANGFUSE_SECRET_KEY")?;
         let (public, secret) = (public.trim(), secret.trim());
@@ -65,9 +163,28 @@ impl Config {
             base64::engine::general_purpose::STANDARD.encode(format!("{public}:{secret}"));
         let mut authorization = HeaderValue::from_str(&format!("Basic {encoded}")).ok()?;
         authorization.set_sensitive(true);
+        let environment = getenv("LANGFUSE_ENVIRONMENT").filter(|s| !s.is_empty());
+        if environment.as_ref().is_some_and(|s| {
+            s.len() > 40
+                || s.starts_with("langfuse")
+                || !s
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-_".contains(&b))
+        }) {
+            tracing::warn!("Invalid Langfuse environment");
+            return None;
+        }
+        let interval = getenv("GROK_LANGFUSE_BATCH_INTERVAL_MS")
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(3000)
+            .clamp(100, 60000);
         Some(Self {
             endpoint,
             authorization,
+            protocol,
+            environment,
+            interval: Duration::from_millis(interval),
+            capture: Capture::resolve(getenv),
         })
     }
 
@@ -76,7 +193,7 @@ impl Config {
         timeout: Duration,
         version: &str,
         health: Arc<ExportHealth>,
-    ) -> Option<Arc<BatchSpanProcessor>> {
+    ) -> Option<Arc<Sink>> {
         // Construct the blocking client outside Tokio; only the SDK batch worker does I/O.
         let client = std::thread::Builder::new()
             .name("langfuse-client".into())
@@ -91,17 +208,34 @@ impl Config {
             .join()
             .ok()?
             .ok()?;
-        let resource = Resource::builder_empty()
+        let mut resource = Resource::builder_empty()
             .with_service_name("grok-cli")
-            .with_attribute(KeyValue::new("service.version", version.to_owned()))
-            .build();
+            .with_attribute(KeyValue::new("service.version", version.to_owned()));
+        if let Some(env) = &self.environment {
+            resource =
+                resource.with_attribute(KeyValue::new("deployment.environment.name", env.clone()));
+        }
+        let locked = Arc::new(AtomicBool::new(false));
         let exporter = Exporter {
             config: self.clone(),
             client,
-            resource: (&resource).into(),
+            resource: (&resource.build()).into(),
             health,
+            locked: locked.clone(),
         };
-        Some(Arc::new(BatchSpanProcessor::builder(exporter).build()))
+        let batch = BatchConfigBuilder::default()
+            .with_scheduled_delay(self.interval)
+            .with_max_queue_size(128)
+            .with_max_export_batch_size(16)
+            .build();
+        Some(Arc::new(Sink {
+            processor: BatchSpanProcessor::builder(exporter)
+                .with_batch_config(batch)
+                .build(),
+            capture: self.capture,
+            locked,
+            registry: turn::Registry::default(),
+        }))
     }
 }
 
@@ -114,22 +248,61 @@ struct Exporter {
     client: reqwest::blocking::Client,
     resource: ResourceAttributesWithSchema,
     health: Arc<ExportHealth>,
+    locked: Arc<AtomicBool>,
 }
 
 impl SpanExporter for Exporter {
-    async fn export(&self, batch: Vec<SpanData>) -> OTelSdkResult {
-        let body = ExportTraceServiceRequest {
-            resource_spans: group_spans_by_resource_and_scope(batch, &self.resource),
+    async fn export(&self, mut batch: Vec<SpanData>) -> OTelSdkResult {
+        // Recheck immediately before encoding: the fleet policy can tighten while queued.
+        for span in &mut batch {
+            if self.locked.load(Ordering::Acquire) {
+                capture::remove_content(span);
+            }
+            if let Some(env) = &self.config.environment {
+                span.attributes
+                    .push(KeyValue::new("langfuse.environment", env.clone()));
+            }
+        }
+        let protocol = self.config.protocol;
+        let (content_type, payload) = if protocol == Protocol::Ingestion {
+            (
+                "application/json",
+                serde_json::to_vec(&ingestion::batch(&batch)),
+            )
+        } else {
+            let body = ExportTraceServiceRequest {
+                resource_spans: group_spans_by_resource_and_scope(batch, &self.resource),
+            };
+            if protocol == Protocol::Protobuf {
+                ("application/x-protobuf", Ok(body.encode_to_vec()))
+            } else {
+                ("application/json", serde_json::to_vec(&body))
+            }
         };
+        let payload = payload.map_err(|_| {
+            self.health.export_failures.fetch_add(1, Ordering::Relaxed);
+            OTelSdkError::InternalFailure("Langfuse encoding failed".into())
+        })?;
         let response = self
             .client
             .post(self.config.endpoint.clone())
             .header(AUTHORIZATION, self.config.authorization.clone())
-            .header(CONTENT_TYPE, "application/x-protobuf")
-            .body(body.encode_to_vec())
+            .header(CONTENT_TYPE, content_type)
+            .body(payload)
             .send();
         match response {
             Ok(r) if r.status().is_success() => {
+                use std::io::Read;
+                let mut response = Vec::new();
+                if r.take(65537).read_to_end(&mut response).is_err()
+                    || response.len() > 65536
+                    || !protocol.accepted(&response)
+                {
+                    self.health.export_failures.fetch_add(1, Ordering::Relaxed);
+                    return Err(OTelSdkError::InternalFailure(
+                        "Langfuse invalid response or rejected spans".into(),
+                    ));
+                }
                 self.health.export_successes.fetch_add(1, Ordering::Relaxed);
                 Ok(())
             }
@@ -146,118 +319,83 @@ impl SpanExporter for Exporter {
     }
 }
 
-/// Completion events already carry elapsed time. Derive the turn trace and
-/// root span IDs from the per-prompt UUID so children can finish before their
-/// parent without holding an unbounded registry of in-flight turns.
-pub(super) fn span(record: &ExternalRecord, ctx: Option<&ExternalCtxSnapshot>) -> Option<SpanData> {
-    let event = record.event?;
-    let (name, kind) = match event {
-        Event::TurnCompleted => ("grok.turn", "agent"),
-        Event::ApiRequest | Event::ApiError => ("grok.model", "generation"),
-        Event::ToolResult => ("grok.tool", "tool"),
-        _ => return None,
-    };
-    let attr = |key| record.attrs.iter().find(|(k, _)| *k == key).map(|(_, v)| v);
-    let text = |key| match attr(key) {
-        Some(AttrValue::Str(s)) => Some(s.as_str()),
-        _ => None,
-    };
-    let number = |key| match attr(key) {
-        Some(AttrValue::I64(n)) if *n >= 0 => Some(*n),
-        _ => None,
-    };
-    let session = text(Key::SessionId).or_else(|| ctx.map(|c| c.session_id.as_str()))?;
-    let ctx = ctx.filter(|c| c.session_id == session);
-    let prompt = ctx
-        .and_then(|c| c.prompt_id.as_deref())
-        .and_then(|id| Uuid::parse_str(id).ok());
-    // A turn aborted before entering the task-local scope can still have a session ID.
-    let root = event == Event::TurnCompleted;
-    let prompt = prompt.or_else(|| root.then(Uuid::new_v4))?;
-    let root_id = SpanId::from(prompt.as_u64_pair().0);
-    let (id, parent_span_id) = if root {
-        (root_id, SpanId::INVALID)
-    } else {
-        (SpanId::from(Uuid::new_v4().as_u64_pair().1), root_id)
-    };
-    let mut attributes = vec![
-        KeyValue::new("langfuse.trace.name", "grok.turn"),
-        KeyValue::new("langfuse.observation.type", kind),
-        KeyValue::new(
-            "langfuse.session.id",
-            super::emit::scrub_string(Key::SessionId, session.into()),
-        ),
-    ];
-    if let Some(turn) = ctx.and_then(|c| c.turn_number) {
-        attributes.push(KeyValue::new("grok.turn.number", i64::from(turn)));
-    }
-    if let Some(outcome) = text(Key::Outcome) {
-        attributes.push(KeyValue::new("grok.outcome", outcome.to_owned()));
-    }
-    if matches!(event, Event::ApiRequest | Event::ApiError) {
-        if let Some(model) = text(Key::Model) {
-            attributes.push(KeyValue::new(
-                "gen_ai.request.model",
-                super::emit::scrub_string(Key::Model, model.into()),
-            ));
-        }
-        for (key, name) in [
-            (Key::InputTokens, "gen_ai.usage.input_tokens"),
-            (Key::OutputTokens, "gen_ai.usage.output_tokens"),
-            (Key::CacheReadTokens, "gen_ai.usage.cache_read.input_tokens"),
-            (Key::ReasoningTokens, "gen_ai.usage.reasoning.output_tokens"),
-        ] {
-            if let Some(value) = number(key) {
-                attributes.push(KeyValue::new(name, value));
-            }
-        }
-    } else if event == Event::ToolResult
-        && let Some(tool) = text(Key::ToolName)
-    {
-        // The schema supplies a built-in name or a fixed placeholder before gates are applied.
-        attributes.push(KeyValue::new("gen_ai.tool.name", tool.to_owned()));
-    }
-    let failed = event == Event::ApiError
-        || text(Key::Outcome) == Some("error")
-        || matches!(attr(Key::Success), Some(AttrValue::Bool(false)));
-    let end_time = SystemTime::now();
-    let duration = Duration::from_millis(number(Key::DurationMs).unwrap_or_default() as u64);
-    Some(SpanData {
-        span_context: SpanContext::new(
-            TraceId::from(prompt.as_u128()),
-            id,
-            TraceFlags::SAMPLED,
-            false,
-            TraceState::default(),
-        ),
-        parent_span_id,
-        parent_span_is_remote: false,
-        span_kind: if root {
-            SpanKind::Internal
-        } else {
-            SpanKind::Client
-        },
-        name: name.into(),
-        start_time: end_time.checked_sub(duration).unwrap_or(end_time),
-        end_time,
-        attributes,
-        dropped_attributes_count: 0,
-        events: Default::default(),
-        links: Default::default(),
-        status: if failed {
-            Status::error("failed")
-        } else {
-            Status::Unset
-        },
-        instrumentation_scope: InstrumentationScope::builder(SCOPE_NAME).build(),
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use axum::{Router, response::Redirect, routing::post};
     use opentelemetry_sdk::trace::SpanProcessor as _;
+
+    #[test]
+    fn plaintext_is_explicit_and_partial_rejections_are_failures() {
+        let resolve = |allow| {
+            Config::resolve(|key| match key {
+                "LANGFUSE_BASE_URL" => Some("http://example.org:3000".into()),
+                "GROK_LANGFUSE_ALLOW_INSECURE_HTTP" if allow => Some("true".into()),
+                "LANGFUSE_PUBLIC_KEY" | "LANGFUSE_SECRET_KEY" => Some("test".into()),
+                _ => None,
+            })
+        };
+        assert!(resolve(false).is_none());
+        let cfg = resolve(true).unwrap();
+        assert_eq!(cfg.endpoint.path(), "/api/public/otel/v1/traces");
+        assert_eq!(cfg.interval, Duration::from_secs(3));
+        assert_eq!(cfg.protocol, Protocol::Json);
+        assert!(
+            !cfg.protocol
+                .accepted(br#"{"partialSuccess":{"rejectedSpans":"1"}}"#)
+        );
+        assert!(!Protocol::Ingestion.accepted(br#"{"errors":[{"status":400}]}"#));
+        assert!(!Protocol::Protobuf.accepted(b"invalid"));
+    }
+
+    #[tokio::test]
+    async fn legacy_ingestion_uses_the_same_trace_and_generation_ids() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let app = Router::new().route(
+            "/api/public/ingestion",
+            post(move |body: axum::body::Bytes| async move {
+                tx.send(body).unwrap();
+                (http::StatusCode::MULTI_STATUS, r#"{"errors":[]}"#)
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let config = Config::resolve(|key| match key {
+            "LANGFUSE_BASE_URL" => Some(base.clone()),
+            "LANGFUSE_PUBLIC_KEY" | "LANGFUSE_SECRET_KEY" => Some("test".into()),
+            "GROK_LANGFUSE_PROTOCOL" => Some("ingestion".into()),
+            "LANGFUSE_ENVIRONMENT" => Some("dev".into()),
+            _ => None,
+        })
+        .unwrap();
+        let health = Arc::new(ExportHealth::default());
+        let sink = config
+            .build(Duration::from_secs(2), "test", health.clone())
+            .unwrap();
+        let turn = Turn::new(sink.clone(), "session", 1, "private-prompt");
+        let now = std::time::SystemTime::now();
+        for kind in ["agent", "generation", "tool"] {
+            sink.processor
+                .on_end(turn.ctx.span(kind.into(), kind, now, now, vec![], false));
+        }
+        tokio::task::spawn_blocking(move || sink.processor.shutdown())
+            .await
+            .unwrap()
+            .unwrap();
+        let body = rx.try_recv().unwrap();
+        assert!(!String::from_utf8_lossy(&body).contains("private-prompt"));
+        let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let batch = &request["batch"];
+        assert_eq!(batch[0]["type"], "trace-create");
+        assert_eq!(batch[0]["body"]["sessionId"], "session");
+        assert_eq!(batch[0]["body"]["environment"], "dev");
+        assert_eq!(batch[1]["type"], "generation-create");
+        assert_eq!(batch[2]["type"], "span-create");
+        assert_eq!(batch[1]["body"]["traceId"], batch[0]["body"]["id"]);
+        assert_eq!(health.export_successes.load(Ordering::Relaxed), 1);
+        server.abort();
+    }
 
     #[tokio::test]
     async fn shutdown_drains_pending_spans_without_following_redirects() {
@@ -281,13 +419,17 @@ mod tests {
         let processor = config
             .build(Duration::from_secs(2), "test", health.clone())
             .unwrap();
-        let record = ExternalRecord {
-            event: Some(Event::TurnCompleted),
-            attrs: vec![(Key::SessionId, AttrValue::from("session"))],
-            ..Default::default()
-        };
-        processor.on_end(span(&record, None).unwrap());
-        let _ = tokio::task::spawn_blocking(move || processor.shutdown())
+        let turn = Turn::new(processor.clone(), "session", 0, "prompt");
+        let now = std::time::SystemTime::now();
+        processor.processor.on_end(turn.ctx.span(
+            "grok.turn".into(),
+            "agent",
+            now,
+            now,
+            vec![],
+            false,
+        ));
+        let _ = tokio::task::spawn_blocking(move || processor.processor.shutdown())
             .await
             .unwrap();
         assert_eq!(health.export_failures.load(Ordering::Relaxed), 1);

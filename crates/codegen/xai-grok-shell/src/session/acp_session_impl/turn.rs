@@ -109,6 +109,7 @@ impl TurnTelemetryOutcome {
 /// is known, else a `task_aborted` fallback on [`Drop`] when the turn future is aborted first.
 struct TurnCompletionEmitter {
     session: Arc<SessionActor>,
+    trace: Option<xai_grok_telemetry::external::langfuse::Turn>,
     model_id: String,
     started: std::time::Instant,
     emitted: bool,
@@ -119,6 +120,7 @@ impl TurnCompletionEmitter {
     fn new(session: Arc<SessionActor>, model_id: String, started: std::time::Instant) -> Self {
         Self {
             session,
+            trace: None,
             model_id,
             started,
             emitted: false,
@@ -145,10 +147,20 @@ impl TurnCompletionEmitter {
             TurnTelemetryOutcome::error(err),
             duration_ms,
             tool_call_count,
+            None,
         );
     }
-    fn emit(&mut self, outcome: TurnTelemetryOutcome, duration_ms: u64, tool_call_count: u32) {
+    fn emit(
+        &mut self,
+        outcome: TurnTelemetryOutcome,
+        duration_ms: u64,
+        tool_call_count: u32,
+        final_answer: Option<&str>,
+    ) {
         self.emitted = true;
+        if let Some(trace) = self.trace.take() {
+            trace.finish(outcome.outcome, &self.model_id, final_answer);
+        }
         xai_grok_telemetry::session_ctx::log_event(xai_grok_telemetry::events::TurnCompleted {
             outcome: outcome.outcome,
             duration_ms,
@@ -176,6 +188,7 @@ impl Drop for TurnCompletionEmitter {
             TurnTelemetryOutcome::task_aborted(),
             duration_ms,
             tool_call_count,
+            None,
         );
     }
 }
@@ -944,6 +957,12 @@ impl SessionActor {
                 let _ = ack.send(());
             }
         } else {
+            // Never send blocked prompts or attach a prior turn's answer to them.
+            turn_completion_emitter.trace = xai_grok_telemetry::external::langfuse::Turn::start(
+                self.session_info.id.0.as_ref(),
+                turn_number,
+                &original_prompt_text,
+            );
             self.chat_state_handle.increment_prompt_index();
             *self.tool_context.prompt_index.lock().await = current_prompt_index;
             self.tool_context
@@ -1115,7 +1134,7 @@ impl SessionActor {
                     model_id,
                     client_identifier: effective_client_identifier,
                     screen_mode: prompt_screen_mode,
-                    prompt_text: xai_grok_telemetry::external::is_active()
+                    prompt_text: xai_grok_telemetry::external::logs_active()
                         .then(|| user_message.to_owned()),
                     command_name: otel_command_name,
                 };
@@ -1451,10 +1470,28 @@ impl SessionActor {
                     .await,
             );
         }
+        let outcome = TurnTelemetryOutcome::from_result(&result);
+        // Generation output is the final answer only. Log export below intentionally
+        // retains earlier assistant bubbles and partial output on interrupted turns.
+        let final_answer = if matches!(
+            outcome.outcome,
+            xai_grok_telemetry::events::Outcome::Completed
+        ) && turn_completion_emitter
+            .trace
+            .as_ref()
+            .is_some_and(|t| t.captures_output())
+        {
+            self.chat_state_handle
+                .get_last_assistant_text_in_turn()
+                .await
+        } else {
+            None
+        };
         turn_completion_emitter.emit(
-            TurnTelemetryOutcome::from_result(&result),
+            outcome,
             turn_duration_ms,
             turn_tool_count,
+            final_answer.as_deref(),
         );
         let bridge_outcome = turn_result_to_hook_outcome(&result);
         self.observability_bridge
@@ -1466,7 +1503,7 @@ impl SessionActor {
                 model_id: turn_model_id.clone(),
             })
             .await;
-        if xai_grok_telemetry::external::is_active() {
+        if xai_grok_telemetry::external::logs_active() {
             let committed = self
                 .chat_state_handle
                 .get_assistant_text_in_turn()
@@ -3368,29 +3405,26 @@ impl SessionActor {
             let model_duration_ms = model_timer.elapsed().as_millis() as u64;
             {
                 let model_id = self.current_model_id().await;
-                xai_grok_telemetry::session_ctx::log_event(
-                    xai_grok_telemetry::events::ModelResponseReceived {
-                        model_id,
-                        duration_ms: model_duration_ms,
-                        stop_reason: response
-                            .stop_reason
-                            .as_ref()
-                            .map(|r| format!("{r:?}").to_ascii_lowercase()),
-                        prompt_tokens: response.usage.as_ref().map(|u| u.prompt_tokens),
-                        completion_tokens: response.usage.as_ref().map(|u| u.completion_tokens),
-                        reasoning_tokens: response.usage.as_ref().map(|u| u.reasoning_tokens),
-                        cached_prompt_tokens: response
-                            .usage
-                            .as_ref()
-                            .map(|u| u.cached_prompt_tokens),
-                        cache_creation_tokens: response
-                            .usage
-                            .as_ref()
-                            .map(|u| u.cache_creation_prompt_tokens),
-                        context_tokens: response.usage.as_ref().map(|u| u.total_tokens),
-                        cost_usd_ticks: response.cost_usd_ticks,
-                    },
-                );
+                let model_event = xai_grok_telemetry::events::ModelResponseReceived {
+                    model_id,
+                    duration_ms: model_duration_ms,
+                    stop_reason: response
+                        .stop_reason
+                        .as_ref()
+                        .map(|r| format!("{r:?}").to_ascii_lowercase()),
+                    prompt_tokens: response.usage.as_ref().map(|u| u.prompt_tokens),
+                    completion_tokens: response.usage.as_ref().map(|u| u.completion_tokens),
+                    reasoning_tokens: response.usage.as_ref().map(|u| u.reasoning_tokens),
+                    cached_prompt_tokens: response.usage.as_ref().map(|u| u.cached_prompt_tokens),
+                    cache_creation_tokens: response
+                        .usage
+                        .as_ref()
+                        .map(|u| u.cache_creation_prompt_tokens),
+                    context_tokens: response.usage.as_ref().map(|u| u.total_tokens),
+                    cost_usd_ticks: response.cost_usd_ticks,
+                };
+                xai_grok_telemetry::external::langfuse::record_model(&model_event);
+                xai_grok_telemetry::session_ctx::log_event(model_event);
             }
             self.record_response_token_usage(&response, Some(model_duration_ms));
             let response_completed = self.response_completed_update(&response);
