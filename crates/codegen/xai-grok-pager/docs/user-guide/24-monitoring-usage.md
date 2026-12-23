@@ -88,20 +88,78 @@ export LANGFUSE_BASE_URL=https://cloud.langfuse.com  # EU example
 grok
 ```
 
-Both switches, both keys and the base URL are required. The CLI appends
-`/api/public/otel/v1/traces` and sends [OTLP/HTTP protobuf](https://langfuse.com/docs/opentelemetry/get-started)
-with Langfuse Basic auth. Only HTTPS is accepted, except for HTTP on loopback.
-Redirects are disabled. No `OTEL_EXPORTER_OTLP_*` headers, xAI credentials,
-log or metric exporters are needed. The export timeout follows
-`OTEL_EXPORTER_OTLP_TIMEOUT`. Do not repoint the internal trace endpoint.
+Both switches, both keys and the base URL are required. For remote clients
+set them on the **agent server or leader that executes the turn**, then
+restart that process. The client does not forward Langfuse credentials.
+Instead of environment variables for non-secret settings you can use
+`~/.grok/config.toml` (not a project config). Example with content off:
 
-After a turn, look for `grok.turn` in Langfuse. Each turn has its own trace
-grouped by `langfuse.session.id`. `grok.model` generations include the model
-and available token counts; `grok.tool` spans include the built-in tool name
-or a generic MCP/custom label. Durations and error status are recorded.
-Traces never include prompts, answers, tool arguments/results, user email or
-raw error messages, even with log content gates enabled. They use only
-`service.name` and `service.version` as resource attributes.
+```toml
+[telemetry]
+otel_enabled = true
+
+[telemetry.langfuse]
+enabled = true
+base_url = "https://cloud.langfuse.com"
+protocol = "otlp"
+environment = "development"  # optional
+batch_interval_ms = 3000
+allow_insecure_http = false
+capture_input = false
+capture_output = false
+capture_tools = false
+capture_http = false
+max_input_bytes = 65536
+max_output_bytes = 131072
+max_http_body_bytes = 262144
+```
+
+Environment variables override individual keys. Use `LANGFUSE_BASE_URL`,
+`LANGFUSE_ENVIRONMENT` and, for the remaining Langfuse keys, uppercase
+with prefix `GROK_LANGFUSE_` (e.g. `GROK_LANGFUSE_CAPTURE_INPUT=1`).
+`LANGFUSE_PUBLIC_KEY` and `LANGFUSE_SECRET_KEY` are environment-only.
+
+- `otlp` (default) sends OTLP/HTTP JSON to `/api/public/otel/v1/traces`.
+  `otlp-protobuf` uses the same route with binary protobuf. For older
+  installations `ingestion` sends JSON events to `/api/public/ingestion`.
+  There is no automatic fallback or second upload. OTLP is recommended for
+  evaluation. Check that the target server supports your chosen encoding.
+- Basic auth uses the Langfuse key pair, never log/metric headers or xAI
+  credentials. Redirects are disabled. Use HTTPS. HTTP is allowed on loopback;
+  `allow_insecure_http = true` permits plaintext off loopback and exposes
+  **both credentials and trace data** to anyone who can read that connection.
+- A bounded background queue batches every 3 seconds by default (interval
+  clamped to 100–60000 ms). The timeout follows `OTEL_EXPORTER_OTLP_TIMEOUT`.
+  Delivery is best effort; a full queue or shutdown timeout can lose spans.
+
+Each agent turn, including subagents, produces a trace and one generation.
+Child agents have independent trace IDs grouped by the root session; the
+immediate parent trace ID is included when its turn is still active at spawn.
+At turn completion the generation includes the last model, summed reported
+tokens and reported cost (if available). The root and generation close once;
+there is no extra model call to summarize the title. A failure does not invent
+an HTTP request. Tools (`tool:<name>`) and model attempts (`http:METHOD /path`)
+are child spans. Retries, status codes and failed/cancelled streams are
+recorded separately. The HTTP observer covers the agent's sampler submission,
+not general network traffic. Title generation, manual compaction and direct
+user shell commands have no standalone trace.
+
+**Content is off by default**, independent of the `OTEL_LOG_*` switches:
+
+| Key | What turning it on adds |
+| --- | --- |
+| `capture_input` | Prompt on trace and generation; first nonempty line, up to 80 characters, as trace title instead of `grok.turn` or `grok.subagent`. |
+| `capture_output` | Last nonempty assistant message of a completed turn on trace and generation. |
+| `capture_tools` | Detailed MCP/custom tool names, arguments, results and failure messages. Otherwise names use generic labels. |
+| `capture_http` | Model request JSON and response JSON/SSE, **including history, system prompts and tool data even if other capture switches are off**. No auth headers or URL query strings. |
+
+For input/output-based evaluators, enable `capture_input` and `capture_output`
+only after reviewing data retention. Tool arguments/results use the input/output
+limits; existing tool output caps still apply. Byte limits are capped at 256 KiB
+each. Oversized HTTP bodies are omitted, not partially parsed. Streaming chunks
+continue directly to the caller. Secret and user-path scrubbing is best effort,
+not a guarantee: source code, private documents, split tokens or unrecognized
+secrets may remain. Leave content switches off for sensitive workloads.
 
 Set `GROK_LANGFUSE_ENABLED=0` and restart to stop sending traces without
 changing logs or metrics. The external startup gate and fleet disable apply.
@@ -207,8 +265,10 @@ does **not** strip endpoints. If requirements lists any of
 defaults **off** (do not rely on the prompts→responses fallback across that
 boundary).
 
-The TOML exporter settings govern logs and metrics. Langfuse uses a separate
-environment-only opt-in in addition to the external master switch.
+The `otel_*` exporter settings govern logs and metrics. Langfuse uses a separate
+opt-in in addition to the external master switch. Managed content restrictions
+also restrict the corresponding trace fields and disable raw HTTP bodies;
+allowing a log field does not by itself enable trace content.
 
 Fleet enablement is one signed `requirements.toml` (destination, exporters,
 and content gates together). `user.email` is not a pin key — it follows
