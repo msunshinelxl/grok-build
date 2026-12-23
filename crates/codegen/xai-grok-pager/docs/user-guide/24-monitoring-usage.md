@@ -7,7 +7,8 @@
 Grok CLI can export usage **metrics** and **events** to your organization's
 own OpenTelemetry collector, so platform teams can monitor adoption, token
 consumption, tool-permission decisions, and errors across the fleet — without
-any data flowing through SpaceXAI.
+any data flowing through SpaceXAI. You can also send metadata-only
+[traces directly to Langfuse](#langfuse-traces).
 
 ## Related settings
 
@@ -45,7 +46,7 @@ The external stream is:
 off SpaceXAI-side retention (product analytics, session-trace upload,
 coding-data sharing). It does not mute `GROK_EXTERNAL_OTEL`.
 
-When the stream is on:
+When the logs or metrics exporters are on:
 
 - `user.id`, `session.id`, and org/team/deployment ids always export.
 - `user.email` attaches on logs **and** metrics whenever OAuth/gateway auth
@@ -74,6 +75,40 @@ grok
 least one exporter. Conversely, the `OTEL_*` vars alone enable nothing
 without the master switch.
 
+## Langfuse traces
+
+Set `LANGFUSE_PUBLIC_KEY` and `LANGFUSE_SECRET_KEY` from your project's
+secret manager in the launching process. Do not put the keys in TOML or a
+checked-in script. Use the base URL for your region or self-hosted instance:
+
+```bash
+export GROK_EXTERNAL_OTEL=1
+export GROK_LANGFUSE_ENABLED=1
+export LANGFUSE_BASE_URL=https://cloud.langfuse.com  # EU example
+grok
+```
+
+Both switches, both keys and the base URL are required. The CLI appends
+`/api/public/otel/v1/traces` and sends [OTLP/HTTP protobuf](https://langfuse.com/docs/opentelemetry/get-started)
+with Langfuse Basic auth. Only HTTPS is accepted, except for HTTP on loopback.
+Redirects are disabled. No `OTEL_EXPORTER_OTLP_*` headers, xAI credentials,
+log or metric exporters are needed. The export timeout follows
+`OTEL_EXPORTER_OTLP_TIMEOUT`. Do not repoint the internal trace endpoint.
+
+After a turn, look for `grok.turn` in Langfuse. Each turn has its own trace
+grouped by `langfuse.session.id`. `grok.model` generations include the model
+and available token counts; `grok.tool` spans include the built-in tool name
+or a generic MCP/custom label. Durations and error status are recorded.
+Traces never include prompts, answers, tool arguments/results, user email or
+raw error messages, even with log content gates enabled. They use only
+`service.name` and `service.version` as resource attributes.
+
+Set `GROK_LANGFUSE_ENABLED=0` and restart to stop sending traces without
+changing logs or metrics. The external startup gate and fleet disable apply.
+Managed pins on the generic OTLP endpoint or protocol, CA or client identity
+disable this separate destination. The integration does not use the internal
+`trace_upload` setting.
+
 ## Environment variables
 
 | Variable | Default | Meaning |
@@ -85,7 +120,7 @@ without the master switch.
 | `OTEL_EXPORTER_OTLP_LOGS_PROTOCOL` / `..._METRICS_PROTOCOL` | — | Per-signal protocol overrides (same values as the base protocol). Unrecognized values disable the stream. |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | `http://localhost:4318` for HTTP, `http://localhost:4317` for gRPC | Base endpoint. For `http/protobuf`, `/v1/logs` and `/v1/metrics` are appended per the OTLP spec; for `grpc`, the collector endpoint is used as-is. Path appending uses **that signal’s** protocol. |
 | `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` / `..._METRICS_ENDPOINT` | — | Signal-specific overrides, used verbatim. For gRPC these should normally be collector endpoints without `/v1/...` paths. |
-| `OTEL_EXPORTER_OTLP_HEADERS` (+ signal-specific variants) | — | Collector auth (`k=v,k2=v2`). The **only** headers the external exporters send, and the only supported collector-auth mechanism (no config-file headers key — tokens never live on disk). |
+| `OTEL_EXPORTER_OTLP_HEADERS` (+ signal-specific variants) | — | Log and metric collector auth (`k=v,k2=v2`); never forwarded to Langfuse. No config-file headers key. |
 | `OTEL_EXPORTER_OTLP_CERTIFICATE` (+ signal-specific variants) | — | Path to a PEM bundle with additional trusted CA certificate(s) for verifying the collector — for collectors behind a private/corporate CA. Additive to the default trust roots (system store and embedded Mozilla roots). Also settable via `[telemetry] otel_certificate`. |
 | `OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE` / `OTEL_EXPORTER_OTLP_CLIENT_KEY` (+ signal-specific `…_LOGS_…` / `…_METRICS_…` variants) | — | PEM **paths** for mTLS client identity. Both cert and key must be set (base or same signal); half-config is ignored with a warning. Unencrypted PEM keys only. Also settable via `[telemetry] otel_client_certificate` / `otel_client_key`. |
 | `OTEL_EXPORTER_OTLP_TIMEOUT` | `10000` (ms) | Export timeout. |
@@ -172,8 +207,8 @@ does **not** strip endpoints. If requirements lists any of
 defaults **off** (do not rely on the prompts→responses fallback across that
 boundary).
 
-The external stream exports **logs and metrics only** (no customer-facing
-traces exporter).
+The TOML exporter settings govern logs and metrics. Langfuse uses a separate
+environment-only opt-in in addition to the external master switch.
 
 Fleet enablement is one signed `requirements.toml` (destination, exporters,
 and content gates together). `user.email` is not a pin key — it follows
@@ -204,7 +239,7 @@ If your collector receives nothing at all, check the debug log
 (`grok --debug`) for `external otel:` lines — they record whether the stream
 resolved its configuration, and whether it is exporting or suppressed.
 
-## Resource attributes
+## Log and metric resource attributes
 
 | Attribute | Value |
 |---|---|

@@ -309,6 +309,18 @@ impl RequirementOtelPins {
             family.apply(&mut strip, |k| self.listed(k));
         }
         CA_CERT_FAMILY.apply_siblings(&mut strip, |k| self.listed(k));
+        // Langfuse has a dedicated HTTP destination and credentials. A managed
+        // transport, trust or destination pin must not be bypassed by enabling it.
+        if GENERIC_SIGNAL_FAMILIES
+            .iter()
+            .any(|family| family.generic_pinned(|k| self.listed(k)))
+            || CLIENT_IDENTITY_FAMILIES
+                .iter()
+                .chain([&CA_CERT_FAMILY])
+                .any(|family| family.members.iter().any(|(key, _)| self.listed(key)))
+        {
+            strip.insert("GROK_LANGFUSE_ENABLED".into());
+        }
         apply_content_gate_inherit_trap(|k| self.listed(k), None, Some(&mut strip));
 
         let mut out: Vec<String> = strip.into_iter().collect();
@@ -473,6 +485,7 @@ mod tests {
         assert!(names.contains(&GENERIC_ENDPOINT.into()));
         assert!(names.contains(&LOGS_ENDPOINT.into()));
         assert!(names.contains(&METRICS_ENDPOINT.into()));
+        assert!(names.contains(&"GROK_LANGFUSE_ENABLED".into()));
         let getenv = getenv_with_pins(&pins, |name| match name {
             LOGS_ENDPOINT => Some("http://127.0.0.1:9".into()),
             _ => None,

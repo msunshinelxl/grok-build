@@ -79,6 +79,9 @@ opentelemetry_sdk = { workspace = true, features = [
 # gRPC collector endpoint is rejected at exporter build time (GB-4580).
 # aws-lc matches the TLS backend the workspace `tonic` already uses.
 opentelemetry-otlp = { workspace = true, features = ["tls-aws-lc"] }
+# Encode Langfuse OTLP without inheriting the standard exporter's ambient HTTP headers.
+opentelemetry-proto = { workspace = true }
+prost = { workspace = true }
 # Embedded Mozilla trust anchors for the gRPC TLS fallback: keeps `https://`
 # collectors working on hosts with no readable system CA store (parity with
 # the HTTP transport's embedded-roots reqwest client in `otlp_http.rs`).
@@ -106,8 +109,6 @@ opentelemetry_sdk = { workspace = true, features = ["testing"] }
 # The gRPC, TLS, and HTTP over mutual TLS collector transports (tests/otlp_collector/mod.rs).
 axum = { workspace = true }
 axum-server = { workspace = true, features = ["tls-rustls"] }
-opentelemetry-proto = { workspace = true }
-prost = { workspace = true }
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "time"] }
 # The shared OTLP/HTTP collector double and its recorder (tests/external_otlp*.rs).
 xai-grok-test-support = { workspace = true }

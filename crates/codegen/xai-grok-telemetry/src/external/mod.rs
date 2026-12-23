@@ -11,7 +11,7 @@
 //! Structural invariants (enforced by construction and tests):
 //! - The providers here are **never** registered with `opentelemetry::global`; the internal tracer provider owns the global slot.
 //!   Everything goes through the [`EXTERNAL`] registry handle.
-//! - The exporters carry **only** customer headers/metadata from `OTEL_EXPORTER_OTLP_HEADERS`.
+//! - Logs and metrics carry customer OTLP headers; the Langfuse exporter uses its own Basic auth only.
 //!   This module has no dependency on `AuthCredentialProvider` and no code path that can attach internal auth headers.
 //! - Default **off**: with `GROK_EXTERNAL_OTEL` unset (or no exporter selected) nothing is constructed; zero allocation, zero threads, zero sockets.
 //! - Independent of `TelemetryMode`, GCS trace upload, and the user-confirmed data-collection and data-retention opt-outs.
@@ -21,6 +21,7 @@
 
 pub mod config;
 mod emit;
+mod langfuse;
 pub(crate) mod metrics;
 pub(crate) mod providers;
 mod redact;
@@ -35,6 +36,7 @@ use opentelemetry::logs::LoggerProvider as _;
 use opentelemetry::metrics::MeterProvider as _;
 use opentelemetry_sdk::logs::{SdkLogger, SdkLoggerProvider};
 use opentelemetry_sdk::metrics::SdkMeterProvider;
+use opentelemetry_sdk::trace::{BatchSpanProcessor, SpanProcessor};
 
 pub use config::{ContentGates, ExternalOtelConfig, ExternalOtelFileConfig};
 
@@ -79,9 +81,10 @@ pub struct ExternalOtelRemotePolicy {
     pub lock_content_gates: bool,
 }
 
-/// The handle owning both providers.
+/// The handle owning the external providers and optional trace processor.
 /// Never global; reached only through the [`EXTERNAL`] registry.
 pub struct ExternalTelemetry {
+    langfuse: Option<Arc<BatchSpanProcessor>>,
     logger_provider: Option<SdkLoggerProvider>,
     meter_provider: Option<SdkMeterProvider>,
     logger: Option<SdkLogger>,
@@ -176,7 +179,14 @@ fn build_handle(cfg: ExternalOtelConfig) -> Option<Arc<ExternalTelemetry>> {
             return None;
         }
     };
-    if built.logger_provider.is_none() && built.meter_provider.is_none() {
+    let langfuse = cfg.langfuse.as_ref().and_then(|config| {
+        let processor = config.build(cfg.timeout, &cfg.client.service_version, health.clone());
+        if processor.is_none() {
+            tracing::warn!("Langfuse disabled: failed to build HTTP client");
+        }
+        processor
+    });
+    if built.logger_provider.is_none() && built.meter_provider.is_none() && langfuse.is_none() {
         return None;
     }
 
@@ -219,10 +229,12 @@ fn build_handle(cfg: ExternalOtelConfig) -> Option<Arc<ExternalTelemetry>> {
     tracing::debug!(
         metrics_exporter = configured_meta.metrics_exporter,
         logs_exporter = configured_meta.logs_exporter,
+        langfuse = langfuse.is_some(),
         "external otel: stream active"
     );
 
     Some(Arc::new(ExternalTelemetry {
+        langfuse,
         logger_provider: built.logger_provider,
         meter_provider: built.meter_provider,
         logger,
@@ -410,7 +422,7 @@ pub(crate) fn apply_remote_policy_on(ext: &ExternalTelemetry, policy: ExternalOt
     }
 }
 
-/// Flush both providers.
+/// Flush all external signals.
 /// On the logout path this runs *before* credentials are cleared, so post-logout records cannot carry the prior user's ids.
 /// Follow with [`set_identity`] carrying the new/empty identity.
 pub fn flush() {
@@ -421,6 +433,11 @@ pub fn flush() {
 }
 
 pub(crate) fn flush_on(ext: &ExternalTelemetry) {
+    if let Some(p) = ext.langfuse.as_ref()
+        && let Err(e) = p.force_flush()
+    {
+        tracing::debug!(error = %e, "Langfuse flush failed");
+    }
     if let Some(p) = ext.logger_provider.as_ref()
         && let Err(e) = p.force_flush()
     {
@@ -440,12 +457,16 @@ pub fn shutdown() {
     };
     ext.shutdown_once.call_once(|| {
         ext.active.store(false, Ordering::Relaxed);
+        let langfuse = ext.langfuse.clone();
         let logger_provider = ext.logger_provider.clone();
         let meter_provider = ext.meter_provider.clone();
         xai_grok_otel::timeout::run_with_timeout(
             "external otel",
             xai_grok_otel::timeout::OTEL_SHUTDOWN_TIMEOUT,
             move || {
+                // A slow Langfuse host must not consume the entire exit budget
+                // before the existing log and metric exporters even start.
+                let traces = langfuse.map(|p| std::thread::spawn(move || p.shutdown()));
                 if let Some(p) = logger_provider
                     && let Err(e) = p.shutdown()
                 {
@@ -455,6 +476,11 @@ pub fn shutdown() {
                     && let Err(e) = p.shutdown()
                 {
                     tracing::debug!(error = %e, "external otel: meter shutdown failed");
+                }
+                if let Some(traces) = traces
+                    && let Ok(Err(e)) = traces.join()
+                {
+                    tracing::debug!(error = %e, "Langfuse shutdown failed");
                 }
             },
         );
@@ -558,6 +584,7 @@ pub(crate) mod test_support {
         let instruments = metrics::Instruments::new(&meter_provider.meter(schema::SCOPE_NAME));
 
         let ext = ExternalTelemetry {
+            langfuse: None,
             logger_provider: Some(logger_provider),
             meter_provider: Some(meter_provider),
             logger: Some(logger),
