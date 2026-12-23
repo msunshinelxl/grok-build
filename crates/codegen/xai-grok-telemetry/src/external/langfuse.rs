@@ -376,8 +376,16 @@ mod tests {
         let turn = Turn::new(sink.clone(), "session", 1, "private-prompt");
         let now = std::time::SystemTime::now();
         for kind in ["agent", "generation", "tool"] {
+            let attrs = if kind == "generation" {
+                vec![
+                    KeyValue::new("langfuse.observation.usage_details", r#"{"input":12}"#),
+                    KeyValue::new("langfuse.observation.cost_details", r#"{"total":0.1}"#),
+                ]
+            } else {
+                vec![]
+            };
             sink.processor
-                .on_end(turn.ctx.span(kind.into(), kind, now, now, vec![], false));
+                .on_end(turn.ctx.span(kind.into(), kind, now, now, attrs, false));
         }
         tokio::task::spawn_blocking(move || sink.processor.shutdown())
             .await
@@ -391,6 +399,8 @@ mod tests {
         assert_eq!(batch[0]["body"]["sessionId"], "session");
         assert_eq!(batch[0]["body"]["environment"], "dev");
         assert_eq!(batch[1]["type"], "generation-create");
+        assert_eq!(batch[1]["body"]["usageDetails"]["input"], 12);
+        assert_eq!(batch[1]["body"]["costDetails"]["total"], 0.1);
         assert_eq!(batch[2]["type"], "span-create");
         assert_eq!(batch[1]["body"]["traceId"], batch[0]["body"]["id"]);
         assert_eq!(health.export_successes.load(Ordering::Relaxed), 1);

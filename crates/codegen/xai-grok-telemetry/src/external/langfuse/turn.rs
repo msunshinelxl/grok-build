@@ -129,15 +129,21 @@ impl Usage {
             }
         }
         // Cached and reasoning tokens are breakdowns, not additional tokens.
-        if let [Some(input), Some(output), ..] = self.tokens {
+        let [input, output, ..] = self.tokens;
+        if input.is_some() || output.is_some() {
+            let mut usage = serde_json::Map::new();
+            if let Some(n) = input {
+                usage.insert("input".into(), n.into());
+            }
+            if let Some(n) = output {
+                usage.insert("output".into(), n.into());
+            }
+            if let (Some(a), Some(b)) = (input, output) {
+                usage.insert("total".into(), a.saturating_add(b).into());
+            }
             attrs.push(KeyValue::new(
                 "langfuse.observation.usage_details",
-                serde_json::json!({
-                    "input": input,
-                    "output": output,
-                    "total": input.saturating_add(output)
-                })
-                .to_string(),
+                serde_json::Value::Object(usage).to_string(),
             ));
         }
         if let Some(ticks) = self.ticks {
