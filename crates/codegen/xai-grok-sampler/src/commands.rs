@@ -18,6 +18,7 @@ pub(crate) enum SamplerCommand {
     Submit {
         request_id: RequestId,
         request: Box<ConversationRequest>,
+        observer: Option<std::sync::Arc<dyn crate::http_trace::Observer>>,
         config: Option<Box<SamplerConfig>>,
         completion_tx: Option<oneshot::Sender<CollectedSamplingResult>>,
     },

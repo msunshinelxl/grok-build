@@ -2666,6 +2666,15 @@ fn telemetry_otel_file_config(
 ) -> xai_grok_telemetry::external::ExternalOtelFileConfig {
     xai_grok_telemetry::external::ExternalOtelFileConfig {
         enabled: t.get("otel_enabled").and_then(toml::Value::as_bool),
+        langfuse: t.get("langfuse").and_then(|value| {
+            value
+                .clone()
+                .try_into()
+                .inspect_err(|_| {
+                    tracing::warn!("external otel: ignoring malformed [telemetry.langfuse]");
+                })
+                .ok()
+        }),
         metrics_exporter: telemetry_otel_str(t, "otel_metrics_exporter"),
         logs_exporter: telemetry_otel_str(t, "otel_logs_exporter"),
         endpoint: telemetry_otel_str(t, "otel_endpoint"),
@@ -2704,7 +2713,8 @@ fn telemetry_otel_file_config(
     }
 }
 /// Resolve the external OTEL stream configuration at process startup. Env and local config only: remote settings are not yet available when tracing init runs.
-/// Layering follows `resolve_telemetry_mode`: **requirement > env > config > remote > default**. The `[telemetry]` `otel_*` keys from the effective config sit under the env vars.
+/// Layering follows `resolve_telemetry_mode`: **requirement > env > config > remote > default**. The `[telemetry]` `otel_*` keys and `[telemetry.langfuse]` sit under the env vars.
+/// Use global config layers only, never project `.grok/config.toml`: the destination receives credentials from the launching process.
 /// That config already includes managed-config layers distributed by `grok setup`. Requirements pins are applied on top, and the remote layer is restrictive-only and asynchronous ([`apply_external_otel_remote_policy`]).
 pub fn resolve_external_otel_config(
     client: xai_grok_telemetry::external::config::ExternalClientInfo,

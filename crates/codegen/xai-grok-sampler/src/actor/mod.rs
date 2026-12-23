@@ -87,6 +87,7 @@ impl SamplerActor {
             SamplerCommand::Submit {
                 request_id,
                 request,
+                observer,
                 config,
                 completion_tx,
             } => {
@@ -104,7 +105,7 @@ impl SamplerActor {
                 let event_tx = self.event_tx.clone();
                 let retry_policy = self.state.retry_policy.clone();
                 let request_inner = *request;
-                self.tasks.spawn(request_task::run_request_task(
+                let task = request_task::run_request_task(
                     request_id,
                     request_inner,
                     effective_config,
@@ -112,7 +113,10 @@ impl SamplerActor {
                     event_tx,
                     cancel_token,
                     completion_tx,
-                ));
+                );
+                // Tokio task locals don't cross the command channel or JoinSet::spawn.
+                // Restore only this submission's observer, including all retries.
+                self.tasks.spawn(crate::http_trace::scope(observer, task));
             }
             SamplerCommand::Cancel { request_id } => {
                 self.state.cancel(&request_id);

@@ -1072,8 +1072,9 @@ impl SessionActor {
                 }
                 Err(_) => true,
             };
-            let (ext_tool_output, ext_error_message) = if xai_grok_telemetry::external::is_active()
-            {
+            let need_tool_details = xai_grok_telemetry::external::logs_active()
+                || xai_grok_telemetry::external::langfuse::captures_tools();
+            let (ext_tool_output, ext_error_message) = if need_tool_details {
                 external_tool_bodies(&result)
             } else {
                 (None, None)
@@ -1242,7 +1243,7 @@ impl SessionActor {
                     },
                 )
                 .await;
-            let (ext_file_path, ext_parameters) = if xai_grok_telemetry::external::is_active() {
+            let (ext_file_path, ext_parameters) = if need_tool_details {
                 let parsed: Option<serde_json::Value> =
                     serde_json::from_str(&prepared.raw_arguments).ok();
                 let file_path = parsed.as_ref().and_then(|v| {
@@ -1255,7 +1256,7 @@ impl SessionActor {
             } else {
                 (None, None)
             };
-            xai_grok_telemetry::session_ctx::log_event(crate::session::telemetry::completed_event(
+            let tool_event = crate::session::telemetry::completed_event(
                 crate::session::telemetry::CompletedTool {
                     tool_name: &prepared.tool_name,
                     projection: &projection,
@@ -1265,12 +1266,13 @@ impl SessionActor {
                     tool_result_size_bytes,
                     file_path: ext_file_path,
                     parameters: ext_parameters,
-                    tool_use_id: xai_grok_telemetry::external::is_active()
-                        .then(|| prepared.call_id.clone()),
+                    tool_use_id: need_tool_details.then(|| prepared.call_id.clone()),
                     tool_output: ext_tool_output,
                     error_message: ext_error_message,
                 },
-            ));
+            );
+            xai_grok_telemetry::external::langfuse::record_tool(&tool_event);
+            xai_grok_telemetry::session_ctx::log_event(tool_event);
             if let Some(artifact) = compaction_artifact_read(prepared.authored_arguments()) {
                 xai_grok_telemetry::event_span!(
                     "compaction.segment_read",

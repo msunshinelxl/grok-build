@@ -550,7 +550,20 @@ User-level configuration lives in `$GROK_HOME/config.toml` (default `~/.grok/con
 
 | Key | Type / Values | Requirements | Managed | Details |
 | --- | --- | --- | --- | --- |
-| `telemetry.otel_enabled` | `boolean` | `pin` | `user` | External OTEL master switch. Also GROK_EXTERNAL_OTEL. |
+| `telemetry.otel_enabled` | `boolean` | `pin` | `user` | External OTEL master switch. True permits selected logs/metrics; false disables all external exports, including Langfuse. Also GROK_EXTERNAL_OTEL. |
+| `telemetry.langfuse.enabled` | `boolean` | `—` | `user` | [Langfuse traces](24-monitoring-usage.md#langfuse-traces) default on with a base URL, LANGFUSE_PUBLIC_KEY and LANGFUSE_SECRET_KEY (keys are environment-only). Set false to disable. |
+| `telemetry.langfuse.base_url` | `string` | `—` | `user` | Base URL without API path, query, credentials or fragment. Also LANGFUSE_BASE_URL. |
+| `telemetry.langfuse.protocol` | `otlp / otlp-protobuf / ingestion` | `—` | `user` | OTLP HTTP JSON (default), OTLP HTTP protobuf, or legacy ingestion. |
+| `telemetry.langfuse.environment` | `string` | `—` | `user` | Optional environment label. Also LANGFUSE_ENVIRONMENT. |
+| `telemetry.langfuse.batch_interval_ms` | `integer` | `—` | `user` | Default 3000, clamped to 100–60000. |
+| `telemetry.langfuse.allow_insecure_http` | `boolean` | `—` | `user` | Set false to reject HTTP off loopback. An HTTP URL exposes credentials and data in plaintext by default; use HTTPS. |
+| `telemetry.langfuse.capture_input` | `boolean` | `—` | `user` | Include prompt and derive trace title from it. Default on. |
+| `telemetry.langfuse.capture_output` | `boolean` | `—` | `user` | Include final assistant answer. Default on. |
+| `telemetry.langfuse.capture_tools` | `boolean` | `—` | `user` | Include tool names, arguments, results and errors. Default on. |
+| `telemetry.langfuse.capture_http` | `boolean` | `—` | `user` | Include model HTTP bodies, potentially including the full history. Default on; requires input, output and tools capture. |
+| `telemetry.langfuse.max_input_bytes` | `integer` | `—` | `user` | Per prompt or tool input. Default 65536. |
+| `telemetry.langfuse.max_output_bytes` | `integer` | `—` | `user` | Per answer or tool output. Default 131072. |
+| `telemetry.langfuse.max_http_body_bytes` | `integer` | `—` | `user` | Per model request or response. Default 262144. Larger bodies are omitted. |
 | `telemetry.otel_metrics_exporter` | `otlp / console / none` | `pin` | `user` | External OTEL metrics exporter. Also OTEL_METRICS_EXPORTER. |
 | `telemetry.otel_logs_exporter` | `otlp / console / none` | `pin` | `user` | External OTEL logs exporter. Also OTEL_LOGS_EXPORTER. |
 | `telemetry.otel_endpoint` | `string` | `pin` | `user` | External OTLP base endpoint. Also OTEL_EXPORTER_OTLP_ENDPOINT. Pin strips developer env and unlisted user/managed file siblings except listed. |

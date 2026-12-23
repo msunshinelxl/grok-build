@@ -67,6 +67,7 @@ impl SamplerHandle {
         let _ = self.cmd_tx.send(SamplerCommand::Submit {
             request_id,
             request: Box::new(request),
+            observer: crate::http_trace::current(),
             config: None,
             completion_tx: None,
         });
@@ -82,6 +83,7 @@ impl SamplerHandle {
         let _ = self.cmd_tx.send(SamplerCommand::Submit {
             request_id,
             request: Box::new(request),
+            observer: crate::http_trace::current(),
             config: Some(Box::new(config)),
             completion_tx: None,
         });
@@ -163,6 +165,7 @@ impl SamplerHandle {
             .send(SamplerCommand::Submit {
                 request_id,
                 request: Box::new(request),
+                observer: crate::http_trace::current(),
                 config: None,
                 completion_tx: Some(completion_tx),
             })

@@ -37,6 +37,7 @@ use xai_grok_sampling_types::{
 
 use crate::config::{AuthScheme, OriginClientInfo, RequestCompression, SamplerConfig};
 use crate::events::SamplingErrorInfo;
+use crate::http_trace;
 use crate::request_compression::{compress_body, should_compress};
 use crate::span_timing::{ERROR, STATUS_CODE, SUCCESS, StreamSpanTiming};
 use crate::stream_classify::{chat_chunk_class, message_event_class, responses_event_class};
@@ -870,7 +871,7 @@ impl SamplingClient {
     /// `sent_bearer` is the fragment [`Self::post`] captured for the request that produced `response` (401 attribution).
     async fn handle_response(
         &self,
-        response: reqwest::Response,
+        response: http_trace::Response,
         sent_bearer: Option<&str>,
     ) -> Result<ChatCompletionResponse> {
         let status = response.status();
@@ -977,7 +978,7 @@ impl SamplingClient {
         &self,
         builder: reqwest::RequestBuilder,
         payload: &T,
-    ) -> Result<reqwest::Request> {
+    ) -> Result<http_trace::Attempt> {
         let json = serde_json::to_vec(payload).map_err(|e| {
             tracing::error!("Failed to serialize request body: {}", e);
             SamplingError::Serialization(e)
@@ -991,26 +992,24 @@ impl SamplingClient {
                 .headers_mut()
                 .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         }
-        let body = if should_compress(self.defaults.request_compression, json.len()) {
-            match compress_body(&json).await {
-                Some(compressed) => {
-                    request
-                        .headers_mut()
-                        .insert(CONTENT_ENCODING, HeaderValue::from_static("zstd"));
-                    compressed
-                }
-                None => json,
-            }
+        let compressed = if should_compress(self.defaults.request_compression, json.len()) {
+            compress_body(&json).await
         } else {
-            json
+            None
         };
-        *request.body_mut() = Some(reqwest::Body::from(body));
-        Ok(request)
+        if compressed.is_some() {
+            request
+                .headers_mut()
+                .insert(CONTENT_ENCODING, HeaderValue::from_static("zstd"));
+        }
+        let mut attempt = http_trace::Attempt::start(request, &json);
+        *attempt.request.body_mut() = Some(reqwest::Body::from(compressed.unwrap_or(json)));
+        Ok(attempt)
     }
 
-    async fn send(&self, request: reqwest::Request) -> Result<reqwest::Response> {
-        self.http
-            .execute(request)
+    async fn send(&self, attempt: http_trace::Attempt) -> Result<http_trace::Response> {
+        attempt
+            .execute(&self.http)
             .await
             .inspect_err(|e| tracing::debug!("HTTP request failed: {}", e))
             .map_err(Into::into)
@@ -1018,11 +1017,11 @@ impl SamplingClient {
 
     async fn execute_stream_request(
         &self,
-        built_request: reqwest::Request,
+        attempt: http_trace::Attempt,
         span_timing: &mut StreamSpanTiming,
-    ) -> Result<reqwest::Response> {
+    ) -> Result<http_trace::Response> {
         span_timing.record_request_build();
-        let response = self.http.execute(built_request).await.map_err(|e| {
+        let response = attempt.execute(&self.http).await.map_err(|e| {
             tracing::debug!("HTTP request failed: {}", e);
             span_timing.record_transport_failure(&e.to_string());
             e
@@ -1097,18 +1096,18 @@ impl SamplingClient {
         let http_request = grok_headers
             .apply(builder)
             .header(ACCEPT, HeaderValue::from_static("text/event-stream"));
-        let built_request = self
+        let attempt = self
             .build_json_request(http_request, &streaming_request)
             .await?;
 
         tracing::debug!(
-            url = %built_request.url(),
-            method = %built_request.method(),
+            url = %attempt.request.url(),
+            method = %attempt.request.method(),
             "Sending chat/completions request"
         );
-        Self::log_request_headers(&built_request, "chat/completions");
+        Self::log_request_headers(&attempt.request, "chat/completions");
         let response = self
-            .execute_stream_request(built_request, &mut span_timing)
+            .execute_stream_request(attempt, &mut span_timing)
             .await?;
 
         let status = response.status();
@@ -1158,7 +1157,8 @@ impl SamplingClient {
         // Strip UTF-8 BOM if present: eventsource-stream 0.2.3 incorrectly slices BOM at byte 1 instead of 3.
         const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
         let mut is_first = true;
-        let byte_stream = response.bytes_stream().map(move |result| {
+        let (bytes, trace) = response.into_stream();
+        let byte_stream = bytes.map(move |result| {
             result.map(|bytes| {
                 if is_first {
                     is_first = false;
@@ -1218,6 +1218,7 @@ impl SamplingClient {
             })
             .boxed();
 
+        let chunks = trace.watch(chunks, chat_chunk_class);
         Ok((
             span_timing.hold_until_first_content(chunks, chat_chunk_class),
             model_metadata,
@@ -1485,16 +1486,16 @@ impl SamplingClient {
                     DEFAULT_EXACT_REPETITION_MIN_TOKENS.to_string(),
                 );
         }
-        let built_request = self.build_json_request(http_request, &request_body).await?;
+        let attempt = self.build_json_request(http_request, &request_body).await?;
 
         tracing::debug!(
-            url = %built_request.url(),
-            method = %built_request.method(),
+            url = %attempt.request.url(),
+            method = %attempt.request.method(),
             "Sending responses API stream request"
         );
-        Self::log_request_headers(&built_request, "responses");
+        Self::log_request_headers(&attempt.request, "responses");
         let response = self
-            .execute_stream_request(built_request, &mut span_timing)
+            .execute_stream_request(attempt, &mut span_timing)
             .await?;
 
         let status = response.status();
@@ -1545,7 +1546,8 @@ impl SamplingClient {
         // Strip UTF-8 BOM if present
         const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
         let mut is_first = true;
-        let byte_stream = response.bytes_stream().map(move |result| {
+        let (bytes, trace) = response.into_stream();
+        let byte_stream = bytes.map(move |result| {
             result.map(|bytes| {
                 if is_first {
                     is_first = false;
@@ -1607,6 +1609,7 @@ impl SamplingClient {
             .filter_map(std::future::ready)
             .boxed();
 
+        let events = trace.watch(events, responses_event_class);
         Ok((
             span_timing.hold_until_first_content(events, responses_event_class),
             model_metadata,
@@ -1810,18 +1813,18 @@ impl SamplingClient {
         let http_request = grok_headers
             .apply(builder)
             .header(ACCEPT, HeaderValue::from_static("text/event-stream"));
-        let built_request = self
+        let attempt = self
             .build_json_request(http_request, &request.inner)
             .await?;
 
         tracing::debug!(
-            url = %built_request.url(),
-            method = %built_request.method(),
+            url = %attempt.request.url(),
+            method = %attempt.request.method(),
             "Sending messages API stream request"
         );
-        Self::log_request_headers(&built_request, "messages");
+        Self::log_request_headers(&attempt.request, "messages");
         let response = self
-            .execute_stream_request(built_request, &mut span_timing)
+            .execute_stream_request(attempt, &mut span_timing)
             .await?;
 
         let status = response.status();
@@ -1872,7 +1875,8 @@ impl SamplingClient {
         // Strip UTF-8 BOM if present
         const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
         let mut is_first = true;
-        let byte_stream = response.bytes_stream().map(move |result| {
+        let (bytes, trace) = response.into_stream();
+        let byte_stream = bytes.map(move |result| {
             result.map(|bytes| {
                 if is_first {
                     is_first = false;
@@ -1933,6 +1937,7 @@ impl SamplingClient {
             })
             .boxed();
 
+        let events = trace.watch(events, message_event_class);
         Ok((
             span_timing.hold_until_first_content(events, message_event_class),
             model_metadata,

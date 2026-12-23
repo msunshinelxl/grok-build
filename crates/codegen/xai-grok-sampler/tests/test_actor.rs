@@ -126,6 +126,204 @@ fn text_chunk_event(content: &str, finish: bool) -> Event {
     Event::default().data(chunk.to_string())
 }
 
+mod http_trace_tests {
+    use super::*;
+    use std::sync::Mutex;
+    use xai_grok_sampler::http_trace::{Observer, Request, scope};
+    use xai_grok_sampler::{RequestCompression, SamplingClient};
+
+    #[derive(Debug, PartialEq)]
+    enum Callback {
+        Start,
+        Headers(u16),
+        Finish(Option<&'static str>),
+        Drop,
+    }
+
+    #[derive(Clone, Default)]
+    struct Recorder {
+        callbacks: Arc<Mutex<Vec<Callback>>>,
+        bytes: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl Observer for Recorder {
+        fn start(&self, method: &str, path: &str, body: Option<&[u8]>) -> Box<dyn Request> {
+            assert_eq!(method, "POST");
+            assert_eq!(path, "/v1/chat/completions");
+            let payload: serde_json::Value = serde_json::from_slice(body.unwrap()).unwrap();
+            assert_eq!(payload.get("model"), Some(&json!("test-model")));
+            self.callbacks.lock().unwrap().push(Callback::Start);
+            Box::new(Recording(self.clone()))
+        }
+    }
+
+    struct Recording(Recorder);
+
+    impl Request for Recording {
+        fn headers(&mut self, status: u16) {
+            self.0
+                .callbacks
+                .lock()
+                .unwrap()
+                .push(Callback::Headers(status));
+        }
+
+        fn chunk(&mut self, bytes: &[u8]) {
+            self.0.bytes.lock().unwrap().extend_from_slice(bytes);
+        }
+
+        fn finish(&mut self, error: Option<&'static str>) {
+            self.0
+                .callbacks
+                .lock()
+                .unwrap()
+                .push(Callback::Finish(error));
+        }
+    }
+
+    impl Drop for Recording {
+        fn drop(&mut self) {
+            self.0.callbacks.lock().unwrap().push(Callback::Drop);
+        }
+    }
+
+    #[tokio::test]
+    async fn observes_bytes_before_eof_and_drops_unfinished_attempt_on_cancel() {
+        let server = MockServer::spawn(Router::new().route(
+            "/v1/chat/completions",
+            post(|| async {
+                let first = Ok::<_, std::convert::Infallible>(text_chunk_event("live", false));
+                Sse::new(stream::iter([first]).chain(stream::pending()))
+            }),
+        ))
+        .await;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let cfg = test_config(server.base_url(), "test-model");
+        let handle = SamplerActor::spawn(cfg, RetryPolicy::default(), tx);
+        let id = RequestId::from("trace-cancel");
+        let trace = Arc::new(Recorder::default());
+        // The submit scope ends before the actor gets a chance to run.
+        scope(Some(trace.clone()), async {
+            handle.submit(id.clone(), user_request("hi"));
+        })
+        .await;
+        await_event_matching(
+            &mut rx,
+            |e| matches!(e, SamplingEvent::FirstToken { .. }),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("first token before HTTP EOF");
+        assert!(String::from_utf8_lossy(&trace.bytes.lock().unwrap()).contains("live"));
+        assert_eq!(
+            *trace.callbacks.lock().unwrap(),
+            [Callback::Start, Callback::Headers(200)]
+        );
+        handle.cancel(id);
+        await_event_matching(
+            &mut rx,
+            |e| matches!(e, SamplingEvent::Failed { .. }),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("cancelled");
+        assert_eq!(
+            *trace.callbacks.lock().unwrap(),
+            [Callback::Start, Callback::Headers(200), Callback::Drop]
+        );
+        server.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn actor_retries_get_distinct_attempts_and_unscoped_submissions_stay_private() {
+        let attempts = Arc::new(AtomicU32::new(0));
+        let server = MockServer::spawn(Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let first = attempts.fetch_add(1, Ordering::SeqCst) == 0;
+                async move {
+                    if first {
+                        return Err((StatusCode::INTERNAL_SERVER_ERROR, "transient"));
+                    }
+                    let parts = sse::chat_completion_events("recovered", "test-model");
+                    Ok(Sse::new(stream::iter(
+                        parts.into_iter().map(Ok::<_, std::convert::Infallible>),
+                    )))
+                }
+            }),
+        ))
+        .await;
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut cfg = test_config(server.base_url(), "test-model");
+        cfg.query_params.insert("token".into(), "excluded".into());
+        let handle = SamplerActor::spawn(cfg, RetryPolicy::default(), tx);
+        let trace = Arc::new(Recorder::default());
+        let collected = scope(
+            Some(trace.clone()),
+            handle.submit_and_collect_with_metadata(
+                RequestId::from("trace-retry"),
+                user_request("hi"),
+            ),
+        )
+        .await;
+        collected.result.expect("retry succeeded");
+        handle
+            .submit_and_collect(RequestId::from("unscoped"), user_request("private"))
+            .await
+            .unwrap();
+        assert_eq!(
+            *trace.callbacks.lock().unwrap(),
+            [
+                Callback::Start,
+                Callback::Headers(500),
+                Callback::Finish(Some("http_status")),
+                Callback::Drop,
+                Callback::Start,
+                Callback::Headers(200),
+                Callback::Finish(None),
+                Callback::Drop,
+            ]
+        );
+        let bytes = trace.bytes.lock().unwrap();
+        assert!(bytes.starts_with(b"transient"));
+        assert!(String::from_utf8_lossy(&bytes).contains("recovered"));
+        server.shutdown();
+    }
+
+    #[tokio::test]
+    async fn nonstreaming_compressed_request_exposes_plain_json_and_http_error_body() {
+        let server = MockServer::spawn(Router::new().route(
+            "/v1/chat/completions",
+            post(|headers: axum::http::HeaderMap| async move {
+                assert_eq!(headers.get("content-encoding").unwrap(), "zstd");
+                (StatusCode::UNAUTHORIZED, "rejected")
+            }),
+        ))
+        .await;
+        let mut cfg = test_config(server.base_url(), "test-model");
+        cfg.request_compression = RequestCompression::Zstd;
+        let client = SamplingClient::new(cfg).unwrap();
+        let trace = Arc::new(Recorder::default());
+        let request = user_request(&"x".repeat(70_000));
+        assert!(
+            scope(Some(trace.clone()), client.conversation(request))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            *trace.callbacks.lock().unwrap(),
+            [
+                Callback::Start,
+                Callback::Headers(401),
+                Callback::Finish(Some("http_status")),
+                Callback::Drop,
+            ]
+        );
+        assert_eq!(trace.bytes.lock().unwrap().as_slice(), b"rejected");
+        server.shutdown();
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Actor lifecycle
 // ---------------------------------------------------------------------------

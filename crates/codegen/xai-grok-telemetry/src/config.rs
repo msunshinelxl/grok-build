@@ -134,6 +134,8 @@ pub struct TelemetryConfig {
     /// `None` inherits from `[features] telemetry`; `Some(false)` disables GCS uploads only.
     pub trace_upload: Option<bool>,
     pub otel_enabled: Option<bool>,
+    /// Parsed here for config validation; the external stream resolves it at startup.
+    pub langfuse: Option<crate::external::config::LangfuseFileConfig>,
     /// External OTEL metrics exporter: `otlp` | `console` | `none`.
     pub otel_metrics_exporter: Option<String>,
     /// External OTEL logs/events exporter: `otlp` | `console` | `none`.
@@ -201,6 +203,7 @@ impl Default for TelemetryConfig {
             mixpanel_enabled,
             trace_upload: None,
             otel_enabled: None,
+            langfuse: None,
             otel_metrics_exporter: None,
             otel_logs_exporter: None,
             otel_endpoint: None,
