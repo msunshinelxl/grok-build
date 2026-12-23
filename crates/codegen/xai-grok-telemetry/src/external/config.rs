@@ -2,8 +2,8 @@
 //! The shell resolves the startup value once and passes the resolved struct to [`crate::external::init`].
 //! The `[telemetry]` `otel_*` keys and `[telemetry.langfuse]` are layered under the env vars.
 //!
-//! Activation requires a **double opt-in**: `GROK_EXTERNAL_OTEL=1` plus a logs, metrics or Langfuse exporter.
-//! The master switch alone enables nothing; the exporter vars alone enable nothing.
+//! Logs and metrics require `GROK_EXTERNAL_OTEL=1` and an exporter. Langfuse
+//! activates with its own URL and credentials. An explicit master denial wins.
 
 use std::time::Duration;
 
@@ -197,7 +197,7 @@ pub struct ExternalOtelFileConfig {
     pub include_session_id: Option<bool>,
 }
 
-/// Returned by [`ExternalOtelConfig::resolve`] only when the double opt-in is satisfied.
+/// Returned by [`ExternalOtelConfig::resolve`] only when at least one exporter is active.
 /// `None` means the module is never constructed (zero allocation, zero threads, zero sockets).
 #[derive(Debug, Clone)]
 pub struct ExternalOtelConfig {
@@ -242,9 +242,9 @@ pub struct ExternalOtelConfig {
     /// Resource identity, filled by the caller at init.
     pub client: ExternalClientInfo,
     /// Set by the shell when the **internal** firehose resolved its endpoint/headers from `OTEL_EXPORTER_OTLP_*` (the deprecated fallback).
-    /// [`crate::external::init`] refuses to activate when true, so the same vars can never feed both the internal and the external exporters.
+    /// The same variables must never configure both internal and external OTLP collectors.
     pub internal_pipeline_consumed_otel_vars: bool,
-    /// Which layer supplied the master switch (`"env"` | `"config"`), for the internal adoption meta-event.
+    /// Which layer supplied the master switch or Langfuse URL (`"env"` | `"config"`).
     /// `remote` is not a possible startup source (init reads env and local config only).
     pub enabled_source: &'static str,
 }
@@ -387,7 +387,7 @@ fn resolve_signal_endpoint(
 
 impl ExternalOtelConfig {
     /// Resolve from process env layered over the optional `[telemetry]` `otel_*` config-file layer.
-    /// Returns `None` unless the double opt-in is satisfied (master switch and at least one real exporter) and the transport is supported.
+    /// Returns `None` when no exporter is enabled or the transport is unsupported.
     pub fn resolve(file: Option<&ExternalOtelFileConfig>) -> Option<Self> {
         Self::resolve_with(|name| std::env::var(name).ok(), file)
     }
@@ -397,20 +397,25 @@ impl ExternalOtelConfig {
         getenv: impl Fn(&str) -> Option<String>,
         file: Option<&ExternalOtelFileConfig>,
     ) -> Option<Self> {
-        // Master switch: env wins over the config file; default off
-        let (enabled, enabled_source) =
-            match getenv(ENV_MASTER_SWITCH).as_deref().and_then(env_bool) {
-                Some(v) => (v, "env"),
-                None => match file.and_then(|f| f.enabled) {
-                    Some(v) => (v, "config"),
-                    None => (false, "env"),
-                },
-            };
-        if !enabled {
+        // An absent master switch must not opt unrelated OTEL exporters in.
+        // An explicit false (including a requirements pin) disables everything.
+        let (master, enabled_source) = match getenv(ENV_MASTER_SWITCH) {
+            // A malformed explicit switch must not fall back to automatic export.
+            Some(raw) => (Some(env_bool(&raw)?), "env"),
+            None => match file.and_then(|f| f.enabled) {
+                Some(v) => (Some(v), "config"),
+                None if getenv("LANGFUSE_BASE_URL").is_some() => (None, "env"),
+                None => (None, "config"),
+            },
+        };
+        if master == Some(false) {
             return None;
         }
 
         let select = |env_name: &str, file_value: Option<&str>| -> ExporterSelection {
+            if master != Some(true) {
+                return ExporterSelection::None;
+            }
             let raw = getenv(env_name).or_else(|| file_value.map(str::to_owned));
             match raw.as_deref().map(ExporterSelection::parse) {
                 Some(Some(sel)) => sel,
@@ -434,10 +439,8 @@ impl ExternalOtelConfig {
         );
         let langfuse_env =
             |name: &str| getenv(name).or_else(|| file?.langfuse.as_ref()?.env_value(name));
-        let langfuse = if langfuse_env("GROK_LANGFUSE_ENABLED")
-            .as_deref()
-            .and_then(env_bool)
-            == Some(true)
+        let langfuse = if super::langfuse::default_on(langfuse_env("GROK_LANGFUSE_ENABLED"))
+            && langfuse_env("LANGFUSE_BASE_URL").is_some()
         {
             let config = super::langfuse::Config::resolve(langfuse_env);
             if config.is_none() {
@@ -449,7 +452,6 @@ impl ExternalOtelConfig {
         } else {
             None
         };
-        // Double opt-in: the master switch alone enables nothing
         if !metrics_exporter.is_active() && !logs_exporter.is_active() && langfuse.is_none() {
             return None;
         }
@@ -832,10 +834,9 @@ mod tests {
     }
 
     #[test]
-    fn langfuse_file_respects_master_and_env_precedence() {
+    fn langfuse_file_defaults_on_and_respects_explicit_denials() {
         let mut file = ExternalOtelFileConfig {
             langfuse: Some(LangfuseFileConfig {
-                enabled: Some(true),
                 base_url: Some("https://example.org".into()),
                 ..Default::default()
             }),
@@ -845,14 +846,20 @@ mod tests {
             ("LANGFUSE_PUBLIC_KEY", "pk-test"),
             ("LANGFUSE_SECRET_KEY", "sk-test"),
         ];
-        assert!(ExternalOtelConfig::resolve_with(env(&credentials), Some(&file)).is_none());
-        file.enabled = Some(true);
         let cfg = ExternalOtelConfig::resolve_with(env(&credentials), Some(&file)).unwrap();
         assert!(cfg.langfuse.is_some());
         assert_eq!(cfg.enabled_source, "config");
+        file.enabled = Some(false);
+        assert!(ExternalOtelConfig::resolve_with(env(&credentials), Some(&file)).is_none());
+        file.enabled = Some(true);
+        file.langfuse.as_mut().unwrap().enabled = Some(false);
+        assert!(ExternalOtelConfig::resolve_with(env(&credentials), Some(&file)).is_none());
+        file.langfuse.as_mut().unwrap().enabled = Some(true);
         for (name, value) in [
             ("GROK_EXTERNAL_OTEL", "0"),
+            ("GROK_EXTERNAL_OTEL", "invalid"),
             ("GROK_LANGFUSE_ENABLED", "0"),
+            ("GROK_LANGFUSE_ENABLED", "invalid"),
             ("LANGFUSE_BASE_URL", ""),
         ] {
             let mut values = credentials.to_vec();
@@ -865,17 +872,25 @@ mod tests {
     }
 
     #[test]
-    fn langfuse_requires_both_switches_and_an_explicit_secure_destination() {
+    fn langfuse_requires_only_its_url_and_key_pair_and_never_enables_other_signals() {
         let settings = [
-            ("GROK_EXTERNAL_OTEL", "1"),
-            ("GROK_LANGFUSE_ENABLED", "1"),
             ("LANGFUSE_BASE_URL", "https://example.org"),
             ("LANGFUSE_PUBLIC_KEY", "pk-test"),
             ("LANGFUSE_SECRET_KEY", "sk-test"),
         ];
         let cfg = ExternalOtelConfig::resolve_with(env(&settings), None).unwrap();
         assert!(cfg.langfuse.is_some());
+        assert_eq!(cfg.enabled_source, "env");
         assert!(!format!("{cfg:?}").contains("Basic "));
+        let mut combined = settings.to_vec();
+        combined.extend([
+            ("OTEL_LOGS_EXPORTER", "otlp"),
+            ("OTEL_METRICS_EXPORTER", "console"),
+        ]);
+        let cfg = ExternalOtelConfig::resolve_with(env(&combined), None).unwrap();
+        assert!(cfg.langfuse.is_some());
+        assert_eq!(cfg.logs_exporter, ExporterSelection::None);
+        assert_eq!(cfg.metrics_exporter, ExporterSelection::None);
         for (missing, _) in settings {
             let values = env(&settings);
             let get = |key: &str| values(key).filter(|_| key != missing);
@@ -883,9 +898,12 @@ mod tests {
                 ExternalOtelConfig::resolve_with(get, None).is_none(),
                 "{missing}"
             );
+            let mut blank = settings.to_vec();
+            blank.push((missing, "  "));
+            assert!(ExternalOtelConfig::resolve_with(env(&blank), None).is_none());
         }
         for url in [
-            "http://example.org",
+            "file:///tmp/trace",
             "https://key@example.org",
             "https://example.org/?secret",
             "",
@@ -893,6 +911,7 @@ mod tests {
             let mut values = settings.to_vec();
             values.push(("LANGFUSE_BASE_URL", url));
             assert!(ExternalOtelConfig::resolve_with(env(&values), None).is_none());
+            values.push(("GROK_EXTERNAL_OTEL", "1"));
             values.push(("OTEL_LOGS_EXPORTER", "otlp"));
             let cfg = ExternalOtelConfig::resolve_with(env(&values), None).unwrap();
             assert!(cfg.langfuse.is_none());

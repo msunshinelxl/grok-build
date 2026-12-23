@@ -34,14 +34,8 @@ async fn captures_turn_children_retries_and_queued_policy_lock() {
         }),
     );
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    external::init(external::ExternalOtelConfig::resolve_with(
+    let mut config = external::ExternalOtelConfig::resolve_with(
         |name| match name {
-            "GROK_EXTERNAL_OTEL"
-            | "GROK_LANGFUSE_ENABLED"
-            | "GROK_LANGFUSE_CAPTURE_INPUT"
-            | "GROK_LANGFUSE_CAPTURE_OUTPUT"
-            | "GROK_LANGFUSE_CAPTURE_TOOLS"
-            | "GROK_LANGFUSE_CAPTURE_HTTP" => Some("1".into()),
             "LANGFUSE_BASE_URL" => Some(base.clone()),
             "LANGFUSE_PUBLIC_KEY" | "LANGFUSE_SECRET_KEY" => Some("test".into()),
             "LANGFUSE_ENVIRONMENT" => Some("development".into()),
@@ -50,7 +44,14 @@ async fn captures_turn_children_retries_and_queued_policy_lock() {
             _ => None,
         },
         None,
-    ));
+    )
+    .unwrap();
+    // No master, Langfuse or capture switches. Even the legacy internal
+    // OTLP fallback must not suppress the dedicated Langfuse transport.
+    config.internal_pipeline_consumed_otel_vars = true;
+    external::init(Some(config));
+    assert!(external::is_active());
+    assert!(!external::logs_active());
     with_session_ctx(context("root"), async {
         session_ctx::begin_prompt_id();
         let root = langfuse::Turn::start("root", 1, "Fix the parser\nMore context").unwrap();

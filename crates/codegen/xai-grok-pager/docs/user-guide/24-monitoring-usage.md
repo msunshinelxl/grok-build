@@ -7,8 +7,9 @@
 Grok CLI can export usage **metrics** and **events** to your organization's
 own OpenTelemetry collector, so platform teams can monitor adoption, token
 consumption, tool-permission decisions, and errors across the fleet — without
-any data flowing through SpaceXAI. You can also send metadata-only
-[traces directly to Langfuse](#langfuse-traces).
+any data flowing through SpaceXAI. With a Langfuse base URL and both project
+keys configured, Grok also sends [traces directly to Langfuse](#langfuse-traces)
+**including conversation, tool and model HTTP content by default**.
 
 ## Related settings
 
@@ -26,7 +27,7 @@ See also [Authentication](02-authentication.md#related-settings) and
 
 ## External OTEL stream
 
-The external stream is:
+The external **logs and metrics** stream is:
 
 - **Off by default**, and requires a *double opt-in* (a master switch **and**
   an explicit exporter selection).
@@ -55,8 +56,8 @@ When the logs or metrics exporters are on:
 - Prompt text, assistant `response`, and tool bodies export only when their
   gates are on. First-party product analytics never receive those bodies.
 
-To keep ZDR machines collector-silent, pin `otel_enabled = false` (or do not
-enable the stream). For a metrics-only SIEM, pin all four `otel_log_*` keys
+To keep ZDR machines collector-silent, pin `otel_enabled = false`. This also
+blocks Langfuse. For a metrics-only SIEM, pin all four `otel_log_*` keys
 `false`.
 
 ## Quick start
@@ -82,33 +83,30 @@ secret manager in the launching process. Do not put the keys in TOML or a
 checked-in script. Use the base URL for your region or self-hosted instance:
 
 ```bash
-export GROK_EXTERNAL_OTEL=1
-export GROK_LANGFUSE_ENABLED=1
 export LANGFUSE_BASE_URL=https://cloud.langfuse.com  # EU example
 grok
 ```
 
-Both switches, both keys and the base URL are required. For remote clients
-set them on the **agent server or leader that executes the turn**, then
+The URL and both nonblank keys are sufficient. No enable flags are required.
+Check inherited environment variables before starting Grok: even credentials
+set for another program will activate traces. If any of the three settings is
+missing, Grok sends no Langfuse traces. This never enables logs or metrics.
+For remote clients set them on the **agent server or leader that executes the turn**, then
 restart that process. The client does not forward Langfuse credentials.
 Instead of environment variables for non-secret settings you can use
-`~/.grok/config.toml` (not a project config). Example with content off:
+`~/.grok/config.toml` (not a project config). Example with full capture:
 
 ```toml
-[telemetry]
-otel_enabled = true
-
 [telemetry.langfuse]
-enabled = true
 base_url = "https://cloud.langfuse.com"
 protocol = "otlp"
 environment = "development"  # optional
 batch_interval_ms = 3000
 allow_insecure_http = false
-capture_input = false
-capture_output = false
-capture_tools = false
-capture_http = false
+capture_input = true
+capture_output = true
+capture_tools = true
+capture_http = true
 max_input_bytes = 65536
 max_output_bytes = 131072
 max_http_body_bytes = 262144
@@ -125,9 +123,9 @@ with prefix `GROK_LANGFUSE_` (e.g. `GROK_LANGFUSE_CAPTURE_INPUT=1`).
   There is no automatic fallback or second upload. OTLP is recommended for
   evaluation. Check that the target server supports your chosen encoding.
 - Basic auth uses the Langfuse key pair, never log/metric headers or xAI
-  credentials. Redirects are disabled. Use HTTPS. HTTP is allowed on loopback;
-  `allow_insecure_http = true` permits plaintext off loopback and exposes
-  **both credentials and trace data** to anyone who can read that connection.
+  credentials. Redirects are disabled. **Use HTTPS.** An `http://` URL sends
+  **both credentials and trace data in plaintext** by default. Set
+  `allow_insecure_http = false` to reject HTTP outside loopback.
 - A bounded background queue batches every 3 seconds by default (interval
   clamped to 100–60000 ms). The timeout follows `OTEL_EXPORTER_OTLP_TIMEOUT`.
   Delivery is best effort; a full queue or shutdown timeout can lose spans.
@@ -144,25 +142,26 @@ recorded separately. The HTTP observer covers the agent's sampler submission,
 not general network traffic. Title generation, manual compaction and direct
 user shell commands have no standalone trace.
 
-**Content is off by default**, independent of the `OTEL_LOG_*` switches:
+**Content is on by default**, independent of the `OTEL_LOG_*` switches:
 
-| Key | What turning it on adds |
+| Key | What is included by default |
 | --- | --- |
 | `capture_input` | Prompt on trace and generation; first nonempty line, up to 80 characters, as trace title instead of `grok.turn` or `grok.subagent`. |
 | `capture_output` | Last nonempty assistant message of a completed turn on trace and generation. |
 | `capture_tools` | Detailed MCP/custom tool names, arguments, results and failure messages. Otherwise names use generic labels. |
-| `capture_http` | Model request JSON and response JSON/SSE, **including history, system prompts and tool data even if other capture switches are off**. No auth headers or URL query strings. |
+| `capture_http` | Model request JSON and response JSON/SSE, **including history, system prompts and tool data**. No auth headers or URL query strings. Disabling any of the three fields above also disables HTTP bodies to avoid recapturing them through history. |
 
-For input/output-based evaluators, enable `capture_input` and `capture_output`
-only after reviewing data retention. Tool arguments/results use the input/output
+For metadata only, set all four `capture_*` flags to `false`.
+Tool arguments/results use the input/output
 limits; existing tool output caps still apply. Byte limits are capped at 256 KiB
 each. Oversized HTTP bodies are omitted, not partially parsed. Streaming chunks
 continue directly to the caller. Secret and user-path scrubbing is best effort,
 not a guarantee: source code, private documents, split tokens or unrecognized
-secrets may remain. Leave content switches off for sensitive workloads.
+secrets may remain. Disable capture for sensitive workloads.
 
 Set `GROK_LANGFUSE_ENABLED=0` and restart to stop sending traces without
-changing logs or metrics. The external startup gate and fleet disable apply.
+changing logs or metrics. `GROK_EXTERNAL_OTEL=0` disables all three signals.
+The external startup gate and fleet disable apply.
 Managed pins on the generic OTLP endpoint or protocol, CA or client identity
 disable this separate destination. The integration does not use the internal
 `trace_upload` setting.
@@ -171,7 +170,7 @@ disable this separate destination. The integration does not use the internal
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `GROK_EXTERNAL_OTEL` | `0` | Master switch. Distinct from `GROK_TELEMETRY_ENABLED`, which controls SpaceXAI-internal product analytics — the two govern opposite-pointing data flows. |
+| `GROK_EXTERNAL_OTEL` | unset | `1` enables selected log/metric exporters. Unset allows configured Langfuse traces only. `0` disables all external exports. Distinct from `GROK_TELEMETRY_ENABLED`, which controls SpaceXAI-internal product analytics. |
 | `OTEL_METRICS_EXPORTER` | `none` | `otlp` \| `console` \| `none`. |
 | `OTEL_LOGS_EXPORTER` | `none` | `otlp` \| `console` \| `none`. Gates the event stream. |
 | `OTEL_EXPORTER_OTLP_PROTOCOL` | `http/protobuf` | `http/protobuf` \| `grpc`. Base protocol for both signals. |
@@ -265,8 +264,8 @@ does **not** strip endpoints. If requirements lists any of
 defaults **off** (do not rely on the prompts→responses fallback across that
 boundary).
 
-The `otel_*` exporter settings govern logs and metrics. Langfuse uses a separate
-opt-in in addition to the external master switch. Managed content restrictions
+The `otel_*` exporter settings govern logs and metrics. Langfuse uses its own
+URL and project keys unless explicitly disabled. Managed content restrictions
 also restrict the corresponding trace fields and disable raw HTTP bodies;
 allowing a log field does not by itself enable trace content.
 

@@ -1,10 +1,9 @@
-//! Opt-in, content-redacted **external OTEL** telemetry stream.
+//! Customer-configured **external OTEL** telemetry stream.
 //!
 //! Enterprise customers point the Grok CLI at *their own* OpenTelemetry collector through the standard `OTEL_*` env vars.
-//! `GROK_EXTERNAL_OTEL` is the master switch.
-//! The stream is independent of ZDR: it ships only to the customer's collector
-//! under an explicit double opt-in. Default content-free (~6 counters and ~17
-//! log-record events); `user.email` is identity, not a content gate.
+//! Logs and metrics require a master switch and exporter, and omit content
+//! by default. Langfuse traces default to full capture when configured with
+//! a project URL and both keys. `GROK_EXTERNAL_OTEL=0` disables all three.
 //! Events fan out from the same typed call sites that emit the product events
 //! ([`crate::session_ctx::log_event`]).
 //!
@@ -13,9 +12,9 @@
 //!   Everything goes through the [`EXTERNAL`] registry handle.
 //! - Logs and metrics carry customer OTLP headers; the Langfuse exporter uses its own Basic auth only.
 //!   This module has no dependency on `AuthCredentialProvider` and no code path that can attach internal auth headers.
-//! - Default **off**: with `GROK_EXTERNAL_OTEL` unset (or no exporter selected) nothing is constructed; zero allocation, zero threads, zero sockets.
+//! - With no active exporter, no providers, threads or sockets are created.
 //! - Independent of `TelemetryMode`, GCS trace upload, and the user-confirmed data-collection and data-retention opt-outs.
-//!   Those govern xAI-side retention; this stream ships only to the customer's own collector under the customer's own explicit double opt-in.
+//!   Those govern xAI-side retention; this stream ships only to the customer's configured destinations.
 //!
 //! This module is the second authoritative privacy boundary in this crate (alongside `otel_layer::redact`).
 
@@ -158,7 +157,10 @@ pub fn init(cfg: Option<ExternalOtelConfig>) {
 fn build_handle(cfg: ExternalOtelConfig) -> Option<Arc<ExternalTelemetry>> {
     // If the internal firehose resolved its endpoint/headers from `OTEL_EXPORTER_OTLP_*` (the deprecated fallback), refuse to activate
     // This check, in code rather than release discipline, keeps the same events from going out twice
-    if cfg.internal_pipeline_consumed_otel_vars {
+    // A Langfuse-only handle uses neither the OTLP endpoints nor the headers.
+    if cfg.internal_pipeline_consumed_otel_vars
+        && (cfg.logs_exporter.is_active() || cfg.metrics_exporter.is_active())
+    {
         tracing::warn!(
             "external otel: refusing to activate — the internal trace pipeline consumed \
              OTEL_EXPORTER_OTLP_* (deprecated fallback). Migrate internal repointing to \

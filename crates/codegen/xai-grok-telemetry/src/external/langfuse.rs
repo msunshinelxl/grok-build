@@ -104,20 +104,28 @@ impl Protocol {
     }
 }
 
-fn enabled(value: Option<String>) -> bool {
-    value.as_deref().and_then(super::config::env_bool) == Some(true)
+// Only an absent setting inherits the default. Blank and malformed overrides
+// must not inadvertently turn content capture back on.
+pub(super) fn default_on(value: Option<String>) -> bool {
+    value.is_none_or(|raw| super::config::env_bool(&raw) == Some(true))
 }
 
 impl Config {
     pub(super) fn resolve(getenv: impl Fn(&str) -> Option<String>) -> Option<Self> {
         let mut endpoint = Url::parse(getenv("LANGFUSE_BASE_URL")?.trim()).ok()?;
+        let public = getenv("LANGFUSE_PUBLIC_KEY")?;
+        let secret = getenv("LANGFUSE_SECRET_KEY")?;
+        let (public, secret) = (public.trim(), secret.trim());
+        if public.is_empty() || public.contains(':') || secret.is_empty() {
+            return None;
+        }
         let host = endpoint.host_str()?;
         let local = host == "localhost"
             || host
                 .trim_matches(['[', ']'])
                 .parse::<std::net::IpAddr>()
                 .is_ok_and(|ip| ip.is_loopback());
-        let allow_http = local || enabled(getenv("GROK_LANGFUSE_ALLOW_INSECURE_HTTP"));
+        let allow_http = local || default_on(getenv("GROK_LANGFUSE_ALLOW_INSECURE_HTTP"));
         if !(endpoint.scheme() == "https" || (endpoint.scheme() == "http" && allow_http))
             || !endpoint.username().is_empty()
             || endpoint.password().is_some()
@@ -128,7 +136,7 @@ impl Config {
         }
         if !local && endpoint.scheme() == "http" {
             tracing::warn!(
-                "Langfuse plaintext HTTP explicitly enabled: credentials and trace data are not encrypted"
+                "Langfuse URL uses plaintext HTTP: credentials and trace data are not encrypted. Use HTTPS or set GROK_LANGFUSE_ALLOW_INSECURE_HTTP=0"
             );
         }
         let protocol = match getenv("GROK_LANGFUSE_PROTOCOL")
@@ -153,12 +161,6 @@ impl Config {
             .ok()?
             .pop_if_empty()
             .extend(suffix);
-        let public = getenv("LANGFUSE_PUBLIC_KEY")?;
-        let secret = getenv("LANGFUSE_SECRET_KEY")?;
-        let (public, secret) = (public.trim(), secret.trim());
-        if public.is_empty() || public.contains(':') || secret.is_empty() {
-            return None;
-        }
         let encoded =
             base64::engine::general_purpose::STANDARD.encode(format!("{public}:{secret}"));
         let mut authorization = HeaderValue::from_str(&format!("Basic {encoded}")).ok()?;
@@ -326,17 +328,19 @@ mod tests {
     use opentelemetry_sdk::trace::SpanProcessor as _;
 
     #[test]
-    fn plaintext_is_explicit_and_partial_rejections_are_failures() {
-        let resolve = |allow| {
+    fn explicit_http_url_respects_transport_denial_and_partial_rejections_are_failures() {
+        let resolve = |allow: Option<&str>| {
             Config::resolve(|key| match key {
                 "LANGFUSE_BASE_URL" => Some("http://example.org:3000".into()),
-                "GROK_LANGFUSE_ALLOW_INSECURE_HTTP" if allow => Some("true".into()),
+                "GROK_LANGFUSE_ALLOW_INSECURE_HTTP" => allow.map(str::to_owned),
                 "LANGFUSE_PUBLIC_KEY" | "LANGFUSE_SECRET_KEY" => Some("test".into()),
                 _ => None,
             })
         };
-        assert!(resolve(false).is_none());
-        let cfg = resolve(true).unwrap();
+        assert!(resolve(Some("false")).is_none());
+        assert!(resolve(Some("true")).is_some());
+        let cfg = resolve(None).unwrap();
+        assert_eq!(cfg.endpoint.scheme(), "http");
         assert_eq!(cfg.endpoint.path(), "/api/public/otel/v1/traces");
         assert_eq!(cfg.interval, Duration::from_secs(3));
         assert_eq!(cfg.protocol, Protocol::Json);
@@ -365,6 +369,7 @@ mod tests {
             "LANGFUSE_BASE_URL" => Some(base.clone()),
             "LANGFUSE_PUBLIC_KEY" | "LANGFUSE_SECRET_KEY" => Some("test".into()),
             "GROK_LANGFUSE_PROTOCOL" => Some("ingestion".into()),
+            "GROK_LANGFUSE_CAPTURE_INPUT" => Some("0".into()),
             "LANGFUSE_ENVIRONMENT" => Some("dev".into()),
             _ => None,
         })

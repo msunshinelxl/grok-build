@@ -333,7 +333,7 @@ impl RequirementOtelPins {
             return;
         }
         let strip: HashSet<String> = self.names_to_strip().into_iter().collect();
-        // An absent env switch would otherwise fall back to `langfuse.enabled = true`.
+        // Do not retain a user-provided Langfuse destination under a transport pin.
         if strip.contains(LANGFUSE_ENABLED) {
             table.remove("langfuse");
         }
@@ -362,6 +362,11 @@ pub fn getenv_with_pins<'a>(
             return Some(v);
         }
         if stripped.contains(name) {
+            // Removing the switch alone would now mean automatic activation
+            // when the process also has the URL and project credentials.
+            if name == LANGFUSE_ENABLED {
+                return Some("0".into());
+            }
             return None;
         }
         getenv(name)
@@ -438,10 +443,7 @@ mod tests {
     #[test]
     fn langfuse_toml_uses_env_credentials_only() {
         let file = req(r#"
-            [telemetry]
-            otel_enabled = true
             [telemetry.langfuse]
-            enabled = true
             base_url = "https://traces.example"
             environment = "dev"
             batch_interval_ms = 500
@@ -594,6 +596,7 @@ mod tests {
             LOGS_ENDPOINT => Some("http://127.0.0.1:9".into()),
             _ => None,
         });
+        assert_eq!(getenv(LANGFUSE_ENABLED).as_deref(), Some("0"));
         assert_eq!(
             getenv(GENERIC_ENDPOINT).as_deref(),
             Some("http://corp:4318")

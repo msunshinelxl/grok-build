@@ -38,6 +38,10 @@ async fn langfuse_only_exports_linked_content_free_turns_and_respects_policy() {
             | "OTEL_LOG_TOOL_CONTENT"
             | "OTEL_LOG_USER_PROMPTS"
             | "OTEL_LOG_TOOL_DETAILS" => Some("1".into()),
+            "GROK_LANGFUSE_CAPTURE_INPUT"
+            | "GROK_LANGFUSE_CAPTURE_OUTPUT"
+            | "GROK_LANGFUSE_CAPTURE_TOOLS"
+            | "GROK_LANGFUSE_CAPTURE_HTTP" => Some("0".into()),
             "LANGFUSE_BASE_URL" => Some(base.clone()),
             "GROK_LANGFUSE_PROTOCOL" => Some("otlp-protobuf".into()),
             "LANGFUSE_PUBLIC_KEY" => Some("public".into()),

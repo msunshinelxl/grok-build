@@ -1,4 +1,5 @@
-//! Independent, default-off content permissions. They never enable OTEL logs.
+//! Full capture for configured Langfuse projects. The derived `Default` is
+//! deliberately all-off for the runtime policy lock, not the startup defaults.
 
 use opentelemetry::KeyValue;
 use opentelemetry_sdk::trace::SpanData;
@@ -23,11 +24,18 @@ impl Capture {
                 .unwrap_or(default)
                 .min(262_144)
         };
+        let input = super::default_on(getenv("GROK_LANGFUSE_CAPTURE_INPUT"));
+        let output = super::default_on(getenv("GROK_LANGFUSE_CAPTURE_OUTPUT"));
+        let tools = super::default_on(getenv("GROK_LANGFUSE_CAPTURE_TOOLS"));
+        // HTTP bodies can contain all three categories. An opt-out must not
+        // silently reappear in the model's conversation history.
+        let http =
+            input && output && tools && super::default_on(getenv("GROK_LANGFUSE_CAPTURE_HTTP"));
         Self {
-            input: super::enabled(getenv("GROK_LANGFUSE_CAPTURE_INPUT")),
-            output: super::enabled(getenv("GROK_LANGFUSE_CAPTURE_OUTPUT")),
-            tools: super::enabled(getenv("GROK_LANGFUSE_CAPTURE_TOOLS")),
-            http: super::enabled(getenv("GROK_LANGFUSE_CAPTURE_HTTP")),
+            input,
+            output,
+            tools,
+            http,
             input_limit: limit("GROK_LANGFUSE_MAX_INPUT_BYTES", 65536),
             output_limit: limit("GROK_LANGFUSE_MAX_OUTPUT_BYTES", 131072),
             http_limit: limit("GROK_LANGFUSE_MAX_HTTP_BODY_BYTES", 262144),
@@ -145,6 +153,34 @@ pub(super) fn remove_content(span: &mut SpanData) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_defaults_to_full_but_content_denials_also_protect_http_history() {
+        let full = Capture::resolve(|_| None);
+        assert!(full.input && full.output && full.tools && full.http);
+        let locked = Capture::default();
+        assert!(!locked.input && !locked.output && !locked.tools && !locked.http);
+        for (gate, expected) in [
+            ("GROK_LANGFUSE_CAPTURE_INPUT", [false, true, true]),
+            ("GROK_LANGFUSE_CAPTURE_OUTPUT", [true, false, true]),
+            ("GROK_LANGFUSE_CAPTURE_TOOLS", [true, true, false]),
+            ("GROK_LANGFUSE_CAPTURE_HTTP", [true, true, true]),
+        ] {
+            for denial in ["0", "false", "", "invalid"] {
+                let capture = Capture::resolve(|key| {
+                    if key == gate {
+                        Some(denial.into())
+                    } else if key == "GROK_LANGFUSE_CAPTURE_HTTP" {
+                        Some("1".into())
+                    } else {
+                        None
+                    }
+                });
+                assert_eq!([capture.input, capture.output, capture.tools], expected);
+                assert!(!capture.http, "{gate}={denial}");
+            }
+        }
+    }
 
     #[test]
     fn redacts_nested_json_and_never_returns_incomplete_sse() {
